@@ -12,6 +12,7 @@ Environment variables required:
 
 from __future__ import annotations
 
+import json
 import os
 
 try:
@@ -258,6 +259,8 @@ Plain-English rules:
 # ===========================================================================
 # LLM, tool list, memory, compiled graph
 # ===========================================================================
+# LLM, tools, memory, compiled graph
+# ===========================================================================
 
 _llm = ChatGroq(
     model="llama-3.3-70b-versatile",
@@ -277,14 +280,60 @@ AGENT_TOOLS = [
 
 _memory = MemorySaver()
 
+
+from langchain_core.runnables import RunnableConfig
+from langchain_core.messages import SystemMessage
+
+
+def _pre_model_hook(state: dict, config: RunnableConfig) -> dict:
+    """
+    Combined pre_model_hook for create_react_agent.
+
+    1. Injects member_id context into the SystemMessage if provided via
+       config['configurable']['member_id'].  This avoids a priming round-trip
+       that leaves ToolMessages in MemorySaver history.
+
+    2. Coerces any ToolMessage.content that is a list or dict to a JSON string.
+       Groq rejects non-string content for role:tool messages (400 error).
+    """
+    from langchain_core.messages import SystemMessage as SM, ToolMessage as TM
+
+    member_id = (config.get("configurable") or {}).get("member_id")
+    context_suffix = (
+        f"\n\n[SESSION CONTEXT] The authenticated member's integer member_id is "
+        f"{member_id}. When you need plan details, call get_member_profile with "
+        f"member_id={member_id} (integer, never a string)."
+        if member_id is not None
+        else ""
+    )
+
+    sanitized = []
+    for msg in state.get("messages", []):
+        # Fix 1: inject member context into the leading SystemMessage
+        if isinstance(msg, SM) and context_suffix and context_suffix not in msg.content:
+            msg = SM(content=msg.content + context_suffix)
+        # Fix 2: coerce non-string ToolMessage content to JSON string
+        if isinstance(msg, TM) and not isinstance(msg.content, str):
+            msg = msg.model_copy(
+                update={"content": json.dumps(msg.content, default=str) or "null"}
+            )
+        sanitized.append(msg)
+
+    return {"messages": sanitized}
+
+
 graph = create_react_agent(
     model=_llm,
     tools=AGENT_TOOLS,
     checkpointer=_memory,
     prompt=SystemMessage(content=SYSTEM_PROMPT),
+    pre_model_hook=_pre_model_hook,
 )
 
 
-def get_config(session_id: str) -> dict:
+def get_config(session_id: str, member_id: int | None = None) -> dict:
     """Return a LangGraph thread config dict for the given session_id."""
-    return {"configurable": {"thread_id": session_id}}
+    cfg: dict = {"thread_id": session_id}
+    if member_id is not None:
+        cfg["member_id"] = member_id
+    return {"configurable": cfg}
