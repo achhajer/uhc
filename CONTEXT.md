@@ -11,5 +11,7 @@ STT/TTS, FastAPI backend, LangGraph agent, Groq LLM (Llama 3.3 70B),
 Supabase Postgres. Everything free-tier.
 NON-NEGOTIABLE RULE: the LLM must never state a dollar figure, coverage
 decision, or provider name unless it just got it from a tool call in
-that same turn.
+that same turn. No login system — the voice agent authenticates the member
+conversationally, using last-4 SSN + birth year, before any other tool
+may be called for that session.
 ---

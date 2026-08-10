@@ -13,6 +13,7 @@ Usage:
 """
 
 import os
+import random
 import sys
 from datetime import datetime, timedelta, timezone
 
@@ -41,6 +42,24 @@ supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 # Helper
 # ---------------------------------------------------------------------------
 
+def clear_existing_data() -> None:
+    """Delete existing records in reverse dependency order for idempotent re-runs."""
+    print("\nClearing existing database tables …")
+    try:
+        supabase.table("appointments").delete().neq("appointment_id", 0).execute()
+        supabase.table("appointment_slots").delete().neq("slot_id", 0).execute()
+        supabase.table("plan_coverage_rules").delete().neq("id", 0).execute()
+        supabase.table("procedures").delete().neq("procedure_code", "").execute()
+        supabase.table("symptom_specialty_map").delete().neq("id", 0).execute()
+        supabase.table("conversation_sessions").delete().neq("session_id", 0).execute()
+        supabase.table("members").delete().neq("member_id", 0).execute()
+        supabase.table("plans").delete().neq("plan_id", 0).execute()
+        supabase.table("providers").delete().neq("provider_id", 0).execute()
+        print("  OK  database tables cleared")
+    except Exception as e:
+        print(f"  Note during cleanup: {e}")
+
+
 def insert(table: str, rows: list[dict]) -> list[dict]:
     """Insert rows and return the inserted records (with server-assigned PKs)."""
     res = supabase.table(table).insert(rows).execute()
@@ -48,7 +67,10 @@ def insert(table: str, rows: list[dict]) -> list[dict]:
 
 
 def summarize(table: str, data: list) -> None:
-    print(f"  ✓  {table:<30} {len(data):>4} rows inserted")
+    print(f"  OK  {table:<30} {len(data):>4} rows inserted")
+
+# Clear existing data first
+clear_existing_data()
 
 # ---------------------------------------------------------------------------
 # 1. plans
@@ -92,7 +114,7 @@ silver_id = plan_id_by_name["UHC Choice Plus Silver"]
 gold_id   = plan_id_by_name["UHC Navigate Gold"]
 
 # ---------------------------------------------------------------------------
-# 2. members  (5 members, covering all 3 plans)
+# 2. members  (5 members, covering all 3 plans with random SSN & birth year)
 # ---------------------------------------------------------------------------
 members_data = [
     {
@@ -102,6 +124,8 @@ members_data = [
         "deductible_met": 750.00,   # fully met
         "oop_met": 1200.00,
         "preferred_city": "Phoenix",
+        "last4_ssn": f"{random.randint(0, 9999):04d}",
+        "birth_year": random.randint(1950, 2005),
     },
     {
         "name": "Brian Nguyen",
@@ -110,6 +134,8 @@ members_data = [
         "deductible_met": 800.00,   # partially met
         "oop_met": 800.00,
         "preferred_city": "Scottsdale",
+        "last4_ssn": f"{random.randint(0, 9999):04d}",
+        "birth_year": random.randint(1950, 2005),
     },
     {
         "name": "Carmen Lopez",
@@ -118,6 +144,8 @@ members_data = [
         "deductible_met": 0.00,     # not yet met
         "oop_met": 0.00,
         "preferred_city": "Phoenix",
+        "last4_ssn": f"{random.randint(0, 9999):04d}",
+        "birth_year": random.randint(1950, 2005),
     },
     {
         "name": "David Kim",
@@ -126,6 +154,8 @@ members_data = [
         "deductible_met": 2000.00,  # fully met
         "oop_met": 3100.00,
         "preferred_city": "Tempe",
+        "last4_ssn": f"{random.randint(0, 9999):04d}",
+        "birth_year": random.randint(1950, 2005),
     },
     {
         "name": "Evelyn Okafor",
@@ -134,6 +164,8 @@ members_data = [
         "deductible_met": 200.00,
         "oop_met": 200.00,
         "preferred_city": "Scottsdale",
+        "last4_ssn": f"{random.randint(0, 9999):04d}",
+        "birth_year": random.randint(1950, 2005),
     },
 ]
 
@@ -509,3 +541,13 @@ print("=" * 52)
 print("  appointments            0 rows  (empty — booked at runtime)")
 print("  conversation_sessions   0 rows  (empty — created at runtime)")
 print("=" * 52 + "\n")
+
+# SECURITY WARNING: This print statement outputs mock member authentication credentials for local testing.
+# This print statement MUST NEVER be executed against a real, production, or non-mock database.
+print("=" * 64)
+print("  MEMBER AUTH CREDENTIALS (MOCK DATA FOR VOICE CONVERSATION TESTING)")
+print("=" * 64)
+for m in inserted_members:
+    print(f"  member_id={m['member_id']} | name={m['name']:<15} | last4_ssn={m['last4_ssn']} | birth_year={m['birth_year']}")
+print("=" * 64 + "\n")
+

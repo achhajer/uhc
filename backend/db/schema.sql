@@ -26,7 +26,9 @@ CREATE TABLE IF NOT EXISTS members (
     plan_id          INT         NOT NULL REFERENCES plans(plan_id),
     deductible_met   NUMERIC(10,2) NOT NULL DEFAULT 0,  -- amount applied so far ($)
     oop_met          NUMERIC(10,2) NOT NULL DEFAULT 0,  -- OOP spend so far ($)
-    preferred_city   TEXT        NOT NULL
+    preferred_city   TEXT        NOT NULL,
+    last4_ssn        VARCHAR(4)  NOT NULL,
+    birth_year       INT         NOT NULL
 );
 
 -- ----------------------------------------------------------------
@@ -110,6 +112,7 @@ CREATE TABLE IF NOT EXISTS conversation_sessions (
     session_id      SERIAL PRIMARY KEY,
     member_id       INT         REFERENCES members(member_id),  -- nullable until auth
     authenticated   BOOLEAN     NOT NULL DEFAULT FALSE,
+    auth_attempts   INT         NOT NULL DEFAULT 0,
     transcript_json JSONB       NOT NULL DEFAULT '[]'::jsonb,
     started_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
