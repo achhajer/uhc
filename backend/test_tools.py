@@ -361,7 +361,7 @@ def t_find_providers_cardio():
     ok = len(results_list) >= 1
     return ok, f"Found {len(results_list)} cardiologist(s): {[p['name'] for p in results_list]}"
 
-check("find_innetwork_providers - Cardiology, Scottsdale ≥1 result", t_find_providers_cardio)
+check("find_innetwork_providers - Cardiology, Scottsdale >= 1 result", t_find_providers_cardio)
 
 
 # ---------------------------------------------------------------------------

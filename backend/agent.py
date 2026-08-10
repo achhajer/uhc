@@ -21,7 +21,16 @@ try:
 except ImportError:
     pass
 
-from langchain_groq import ChatGroq
+try:
+    from langchain_google_genai import ChatGoogleGenerativeAI
+except ImportError:
+    ChatGoogleGenerativeAI = None
+
+try:
+    from langchain_groq import ChatGroq
+except ImportError:
+    ChatGroq = None
+
 from langchain_core.tools import tool
 from langchain_core.messages import SystemMessage
 from langgraph.prebuilt import create_react_agent
@@ -261,15 +270,37 @@ Plain-English rules:
 - Always surface Optum providers (is_optum=True) first when listing doctors.
 """
 
-# ===========================================================================
-# LLM, tools, memory, compiled graph
-# ===========================================================================
+gemini_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
 
-_llm = ChatGroq(
-    model="llama-3.1-8b-instant",
-    temperature=0,
-    api_key=os.environ["GROQ_API_KEY"],
-)
+gemini_model_name = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+
+gemini_llm = None
+if gemini_key and ChatGoogleGenerativeAI:
+    gemini_llm = ChatGoogleGenerativeAI(
+        model="antigravity",
+        temperature=0,
+        max_output_tokens=300,
+        google_api_key=gemini_key,
+    )
+
+groq_llm = None
+if os.environ.get("GROQ_API_KEY") and ChatGroq:
+    groq_llm = ChatGroq(
+        model="llama-3.1-8b-instant",
+        temperature=0,
+        max_tokens=300,
+        api_key=os.environ["GROQ_API_KEY"],
+    )
+
+if gemini_llm and groq_llm:
+    # Primary: Gemini 2.5 Flash, Fallback: Groq (if Gemini hits 429 rate limits)
+    _llm = gemini_llm.with_fallbacks([groq_llm])
+elif gemini_llm:
+    _llm = gemini_llm
+elif groq_llm:
+    _llm = groq_llm
+else:
+    raise RuntimeError("No valid LLM API Key found! Set GEMINI_API_KEY or GROQ_API_KEY in backend/.env")
 
 AGENT_TOOLS = [
     authenticate_member,

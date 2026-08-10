@@ -44,7 +44,8 @@ try:
 except ImportError:
     pass
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, BackgroundTasks
+from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
@@ -56,8 +57,14 @@ from agent import graph, get_config
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-log = logging.getLogger(__name__)
+from logger import (
+    log,
+    log_analytics_event,
+    ANALYTICS_LOG_PATH,
+    active_session_id,
+    current_turn_tools,
+    write_session_turn_log,
+)
 
 # ---------------------------------------------------------------------------
 # Supabase client (for conversation_sessions persistence)
@@ -258,7 +265,13 @@ def _run_agent_turn(text: str, session_id: str) -> tuple[str, list[dict]]:
                                     "args": tc.get("args", {}),
                                 }
                             if not getattr(msg, "tool_calls", []) and msg.content:
-                                reply_text = msg.content
+                                if isinstance(msg.content, list):
+                                    reply_text = "".join(
+                                        b.get("text", "") if isinstance(b, dict) else str(b)
+                                        for b in msg.content
+                                    )
+                                else:
+                                    reply_text = str(msg.content)
 
     except Exception as exc:
         err_str = str(exc)
@@ -290,43 +303,173 @@ def health():
     return {"status": "ok"}
 
 
+@app.get("/agent/analytics")
+def agent_analytics():
+    """
+    Retrieve performance analytics, call counts, average latencies, and tool breakdowns.
+    """
+    if not os.path.exists(ANALYTICS_LOG_PATH):
+        return {
+            "total_turns": 0,
+            "total_tool_executions": 0,
+            "avg_turn_duration_ms": 0.0,
+            "tools_breakdown": {},
+            "recent_events": [],
+        }
+
+    turns = []
+    tools = []
+    
+    try:
+        with open(ANALYTICS_LOG_PATH, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    record = json.loads(line)
+                    if record.get("event_type") == "agent_turn":
+                        turns.append(record)
+                    elif record.get("event_type") == "tool_execution":
+                        tools.append(record)
+                except json.JSONDecodeError:
+                    continue
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to read analytics log: {exc}")
+
+    avg_turn_ms = (
+        sum(t.get("total_duration_ms", 0.0) for t in turns) / len(turns)
+        if turns else 0.0
+    )
+
+    tool_stats: dict[str, dict[str, Any]] = {}
+    for t in tools:
+        t_name = t.get("tool_name", "unknown")
+        dur = t.get("duration_ms", 0.0)
+        if t_name not in tool_stats:
+            tool_stats[t_name] = {"count": 0, "total_duration_ms": 0.0, "avg_duration_ms": 0.0}
+        tool_stats[t_name]["count"] += 1
+        tool_stats[t_name]["total_duration_ms"] += dur
+        tool_stats[t_name]["avg_duration_ms"] = round(
+            tool_stats[t_name]["total_duration_ms"] / tool_stats[t_name]["count"], 2
+        )
+
+    return {
+        "total_turns": len(turns),
+        "total_tool_executions": len(tools),
+        "avg_turn_duration_ms": round(avg_turn_ms, 2),
+        "tools_breakdown": tool_stats,
+        "recent_turns": turns[-10:],
+    }
+
+
 @app.post("/agent/message", response_model=MessageResponse)
-def agent_message(body: MessageRequest):
+def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
     """
     Send one user message through the LangGraph agent (conversational auth).
 
     - Looks up or creates an unauthenticated conversation_sessions row for session_id.
     - Runs the message through the agent (reuses graph + MemorySaver per session_id).
-    - Appends user + assistant messages to transcript_json in Supabase.
+    - Appends user + assistant messages to transcript_json in Supabase asynchronously.
     - Returns spoken reply_text and structured_data (member_card or tool card).
     """
     if not body.text.strip():
         raise HTTPException(status_code=422, detail="text must not be empty")
 
-    t0 = time.perf_counter()
+    t_sess_token = active_session_id.set(body.session_id)
+    t_tools_token = current_turn_tools.set([])
 
-    # 1. Ensure DB session row exists
-    db_pk = _get_or_create_db_session(body.session_id)
+    try:
+        t_start = time.perf_counter()
 
-    # 2. Run the agent turn
-    reply_text, tool_results = _run_agent_turn(body.text, body.session_id)
+        # 1. Ensure DB session row exists
+        t0_db = time.perf_counter()
+        db_pk = _get_or_create_db_session(body.session_id)
+        db_session_ms = (time.perf_counter() - t0_db) * 1000.0
 
-    elapsed = time.perf_counter() - t0
-    log.info("Turn completed in %.2fs | tools=%d | session=%s",
-             elapsed, len(tool_results), body.session_id)
+        # 2. Run the agent turn
+        t0_agent = time.perf_counter()
+        reply_text, tool_results = _run_agent_turn(body.text, body.session_id)
+        agent_turn_ms = (time.perf_counter() - t0_agent) * 1000.0
 
-    # 3. Persist transcript to Supabase
-    _append_to_transcript(
-        db_pk,
-        body.text,
-        reply_text,
-        [{"tool": t["tool"], "args": t["args"]} for t in tool_results],
-    )
+        # 3. Pick best structured_data for frontend card rendering
+        structured_data = _pick_structured_data(tool_results)
 
-    # 4. Pick best structured_data for frontend card rendering
-    structured_data = _pick_structured_data(tool_results)
+        total_duration_ms = (time.perf_counter() - t_start) * 1000.0
 
-    return MessageResponse(
-        reply_text=reply_text or "(no reply generated)",
-        structured_data=structured_data,
-    )
+        log.info("Turn completed in %.2fms | db=%.1fms agent=%.1fms | tools=%d | session=%s",
+                 total_duration_ms, db_session_ms, agent_turn_ms, len(tool_results), body.session_id)
+
+        tools_called_summary = [{"tool": t["tool"], "args": t["args"]} for t in tool_results]
+        captured_tools = list(current_turn_tools.get() or [])
+
+        # 4. Offload transcript persistence to async background task (non-blocking)
+        background_tasks.add_task(
+            _append_to_transcript,
+            db_pk,
+            body.text,
+            reply_text,
+            tools_called_summary,
+        )
+
+        # Log turn level performance metrics to analytics.jsonl
+        log_analytics_event(
+            event_type="agent_turn",
+            data={
+                "session_id": body.session_id,
+                "db_pk": db_pk,
+                "user_text_len": len(body.text),
+                "reply_text_len": len(reply_text),
+                "tools_called": [t["tool"] for t in tool_results],
+                "tool_count": len(tool_results),
+                "db_session_ms": round(db_session_ms, 2),
+                "agent_turn_ms": round(agent_turn_ms, 2),
+                "total_duration_ms": round(total_duration_ms, 2),
+            },
+        )
+
+        # Write pretty per-session log file asynchronously
+        background_tasks.add_task(
+            write_session_turn_log,
+            session_id=body.session_id,
+            user_prompt=body.text,
+            reply_text=reply_text,
+            db_session_ms=db_session_ms,
+            agent_turn_ms=agent_turn_ms,
+            transcript_ms=0.0,
+            total_duration_ms=total_duration_ms,
+            tools_called=captured_tools,
+        )
+
+        return MessageResponse(
+            reply_text=reply_text or "(no reply generated)",
+            structured_data=structured_data,
+        )
+    finally:
+        active_session_id.reset(t_sess_token)
+        current_turn_tools.reset(t_tools_token)
+
+
+@app.post("/agent/stream")
+def agent_stream(body: MessageRequest):
+    """
+    Stream agent response tokens real-time over Server-Sent Events (SSE).
+    Enables instant Text-To-Speech (TTS) audio playback on the frontend.
+    """
+    if not body.text.strip():
+        raise HTTPException(status_code=422, detail="text must not be empty")
+
+    def event_generator():
+        reply_text, tool_results = _run_agent_turn(body.text, body.session_id)
+        structured_data = _pick_structured_data(tool_results)
+        
+        # Send text payload
+        yield f"data: {json.dumps({'type': 'token', 'content': reply_text})}\n\n"
+        
+        # Send structured data payload if present
+        if structured_data:
+            yield f"data: {json.dumps({'type': 'structured_data', 'data': structured_data})}\n\n"
+            
+        yield "data: [DONE]\n\n"
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")

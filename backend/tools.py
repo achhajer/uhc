@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import re
+import functools
 from datetime import datetime, timedelta, timezone
 
 try:
@@ -24,6 +25,7 @@ except ImportError:
     pass
 
 from supabase import create_client, Client
+from logger import time_tool
 
 # ---------------------------------------------------------------------------
 # Supabase client (module-level singleton)
@@ -57,6 +59,34 @@ _EMERGENCY_PHRASES: list[str] = [
     "crushing pressure",
 ]
 
+# ---------------------------------------------------------------------------
+# In-Memory Cache Helpers for Static DB Tables
+# ---------------------------------------------------------------------------
+@functools.lru_cache(maxsize=1)
+def _get_cached_symptom_keywords() -> list[dict]:
+    kw_res = _supabase.table("symptom_specialty_map").select("*").execute()
+    return kw_res.data or []
+
+
+@functools.lru_cache(maxsize=128)
+def _get_cached_coverage_rule(plan_id: int, procedure_code: str) -> dict:
+    real_plan_id = plan_id
+    plan_check = _supabase.table("plans").select("plan_id").eq("plan_id", plan_id).execute()
+    if not plan_check.data:
+        mem_check = _supabase.table("members").select("plan_id").eq("member_id", plan_id).execute()
+        if mem_check.data:
+            real_plan_id = mem_check.data[0]["plan_id"]
+
+    res = (
+        _supabase.table("plan_coverage_rules")
+        .select("*, procedures(description, category, requires_preauth), plans(default_coinsurance_pct, specialist_copay)")
+        .eq("plan_id", real_plan_id)
+        .eq("procedure_code", procedure_code)
+        .single()
+        .execute()
+    )
+    return res.data or {}
+
 
 _session_pk_map: dict[str, int] = {}
 
@@ -79,6 +109,7 @@ def _normalize_digits(val: str | int) -> str:
 # ---------------------------------------------------------------------------
 # 0. authenticate_member
 # ---------------------------------------------------------------------------
+@time_tool
 def authenticate_member(
     session_id: str | int,
     last4_ssn_spoken: str | None = None,
@@ -220,6 +251,7 @@ def authenticate_member(
 # ---------------------------------------------------------------------------
 # 1. get_member_profile
 # ---------------------------------------------------------------------------
+@time_tool
 def get_member_profile(member_id: int) -> dict:
     """
     Return the member's plan name and cost-sharing progress.
@@ -273,6 +305,7 @@ def get_member_profile(member_id: int) -> dict:
 # ---------------------------------------------------------------------------
 # 2. match_specialist
 # ---------------------------------------------------------------------------
+@time_tool
 def match_specialist(symptom_description: str) -> dict:
     """
     Map a free-text symptom description to a specialist type.
@@ -300,9 +333,8 @@ def match_specialist(symptom_description: str) -> dict:
     # --- Step 1: emergency pre-check ---
     emergency_triggered = any(phrase in desc_lower for phrase in _EMERGENCY_PHRASES)
 
-    # --- Step 2: fetch all keywords from DB (small table, ~20 rows) ---
-    kw_res = _supabase.table("symptom_specialty_map").select("*").execute()
-    keywords: list[dict] = kw_res.data  # [{keyword, specialty, is_emergency}, ...]
+    # --- Step 2: fetch keywords from cached DB table ---
+    keywords = _get_cached_symptom_keywords()
 
     matched_specialty: str | None = None
     matched_keyword:   str | None = None
@@ -346,6 +378,7 @@ def match_specialist(symptom_description: str) -> dict:
 # ---------------------------------------------------------------------------
 # 3. check_coverage
 # ---------------------------------------------------------------------------
+@time_tool
 def check_coverage(plan_id: int, procedure_code: str) -> dict:
     """
     Look up whether a procedure is covered under a plan, and what the
@@ -361,24 +394,7 @@ def check_coverage(plan_id: int, procedure_code: str) -> dict:
         }
     Raises: ValueError if plan/procedure combination not found.
     """
-    # Check if passed plan_id is actually a member_id
-    real_plan_id = plan_id
-    plan_check = _supabase.table("plans").select("plan_id").eq("plan_id", plan_id).execute()
-    if not plan_check.data:
-        # Try finding member's plan_id
-        mem_check = _supabase.table("members").select("plan_id").eq("member_id", plan_id).execute()
-        if mem_check.data:
-            real_plan_id = mem_check.data[0]["plan_id"]
-
-    res = (
-        _supabase.table("plan_coverage_rules")
-        .select("*, procedures(description, category, requires_preauth), plans(default_coinsurance_pct, specialist_copay)")
-        .eq("plan_id", real_plan_id)
-        .eq("procedure_code", procedure_code)
-        .single()
-        .execute()
-    )
-    rule = res.data
+    rule = _get_cached_coverage_rule(plan_id, procedure_code)
     if not rule:
         raise ValueError(
             f"No coverage rule found for plan_id={plan_id}, "
@@ -426,6 +442,7 @@ def check_coverage(plan_id: int, procedure_code: str) -> dict:
 # ---------------------------------------------------------------------------
 # 4. estimate_cost
 # ---------------------------------------------------------------------------
+@time_tool
 def estimate_cost(
     member_id: int,
     procedure_code: str,
@@ -528,6 +545,7 @@ def estimate_cost(
 # ---------------------------------------------------------------------------
 # 5. find_innetwork_providers
 # ---------------------------------------------------------------------------
+@time_tool
 def find_innetwork_providers(specialty: str, city: str) -> list[dict]:
     """
     Return in-network providers matching the given specialty and city.
@@ -552,6 +570,7 @@ def find_innetwork_providers(specialty: str, city: str) -> list[dict]:
 # ---------------------------------------------------------------------------
 # 6. get_available_slots
 # ---------------------------------------------------------------------------
+@time_tool
 def get_available_slots(provider_id: int, date_range_days: int = 7) -> list[dict]:
     """
     Return open appointment slots for a provider within the next N days.
@@ -579,6 +598,7 @@ def get_available_slots(provider_id: int, date_range_days: int = 7) -> list[dict
 # ---------------------------------------------------------------------------
 # 7. book_appointment
 # ---------------------------------------------------------------------------
+@time_tool
 def book_appointment(
     member_id:      int,
     provider_id:    int,
