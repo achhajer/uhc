@@ -14,6 +14,7 @@ Environment variables expected (loaded from backend/.env via dotenv or shell):
 from __future__ import annotations
 
 import os
+import re
 from datetime import datetime, timedelta, timezone
 
 try:
@@ -55,6 +56,165 @@ _EMERGENCY_PHRASES: list[str] = [
     "heart attack",
     "crushing pressure",
 ]
+
+
+_session_pk_map: dict[str, int] = {}
+
+WORD_TO_DIGIT = {
+    "zero": "0", "oh": "0", "one": "1", "two": "2", "three": "3",
+    "four": "4", "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9"
+}
+
+
+def _normalize_digits(val: str | int) -> str:
+    """Strip non-digits and normalize spelled-out digit words to numbers."""
+    if isinstance(val, int):
+        return str(val)
+    s = str(val or "").lower()
+    for word, digit in WORD_TO_DIGIT.items():
+        s = re.sub(r'\b' + word + r'\b', digit, s)
+    return "".join(c for c in s if c.isdigit())
+
+
+# ---------------------------------------------------------------------------
+# 0. authenticate_member
+# ---------------------------------------------------------------------------
+def authenticate_member(
+    session_id: str | int,
+    last4_ssn_spoken: str | None = None,
+    birth_year_spoken: str | int | None = None,
+) -> dict:
+    """
+    Verify member identity using spoken last 4 SSN digits and birth year.
+
+    Returns:
+        {
+          "authenticated": bool,
+          "member_id": str | None,
+          "name": str | None,
+          "plan_name": str | None,
+          "preferred_city": str | None,
+          "attempts_remaining": int,
+          "locked": bool
+        }
+    """
+    if not last4_ssn_spoken or not birth_year_spoken:
+        return {
+            "authenticated": False,
+            "member_id": None,
+            "name": None,
+            "plan_name": None,
+            "preferred_city": None,
+            "attempts_remaining": 3,
+            "locked": False,
+            "message": "Both last4_ssn_spoken and birth_year_spoken are required.",
+        }
+
+    clean_ssn = _normalize_digits(last4_ssn_spoken)
+    if len(clean_ssn) > 4:
+        clean_ssn = clean_ssn[-4:]  # take last 4 digits if extra text included
+
+    clean_by_str = _normalize_digits(birth_year_spoken)
+    try:
+        clean_birth_year = int(clean_by_str)
+    except ValueError:
+        clean_birth_year = 0
+
+    # Resolve integer session primary key
+    sess_id_int: int | None = None
+    if isinstance(session_id, int):
+        sess_id_int = session_id
+    elif isinstance(session_id, str):
+        if session_id.isdigit():
+            sess_id_int = int(session_id)
+        elif session_id in _session_pk_map:
+            sess_id_int = _session_pk_map[session_id]
+
+    session_row = None
+    if sess_id_int is not None:
+        res = (
+            _supabase.table("conversation_sessions")
+            .select("*")
+            .eq("session_id", sess_id_int)
+            .execute()
+        )
+        if res.data:
+            session_row = res.data[0]
+
+    if not session_row:
+        insert_data = {
+            "authenticated": False,
+            "auth_attempts": 0,
+            "transcript_json": [],
+        }
+        if sess_id_int is not None:
+            insert_data["session_id"] = sess_id_int
+        new_res = _supabase.table("conversation_sessions").insert(insert_data).execute()
+        session_row = new_res.data[0]
+        sess_id_int = session_row["session_id"]
+        if isinstance(session_id, str):
+            _session_pk_map[session_id] = sess_id_int
+
+    current_attempts = session_row.get("auth_attempts", 0)
+
+    # Check lock status (>= 3 attempts)
+    if current_attempts >= 3:
+        return {
+            "authenticated": False,
+            "member_id": None,
+            "name": None,
+            "plan_name": None,
+            "preferred_city": None,
+            "attempts_remaining": 0,
+            "locked": True,
+        }
+
+    # Query members table for matching SSN + birth year
+    mem_res = (
+        _supabase.table("members")
+        .select("*, plans(plan_name)")
+        .eq("last4_ssn", clean_ssn)
+        .eq("birth_year", clean_birth_year)
+        .execute()
+    )
+
+    if mem_res.data:
+        m = mem_res.data[0]
+        plan_name = m["plans"]["plan_name"] if m.get("plans") else None
+        m_id_str = str(m["member_id"])
+
+        _supabase.table("conversation_sessions").update({
+            "authenticated": True,
+            "member_id": m["member_id"],
+        }).eq("session_id", sess_id_int).execute()
+
+        return {
+            "authenticated": True,
+            "member_id": m_id_str,
+            "name": m["name"],
+            "plan_id": m["plan_id"],
+            "plan_name": plan_name,
+            "preferred_city": m["preferred_city"],
+            "attempts_remaining": 3 - current_attempts,
+            "locked": False,
+        }
+    else:
+        new_attempts = current_attempts + 1
+        is_locked = new_attempts >= 3
+
+        _supabase.table("conversation_sessions").update({
+            "auth_attempts": new_attempts,
+        }).eq("session_id", sess_id_int).execute()
+
+        return {
+            "authenticated": False,
+            "member_id": None,
+            "name": None,
+            "plan_name": None,
+            "preferred_city": None,
+            "attempts_remaining": max(0, 3 - new_attempts),
+            "locked": is_locked,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -201,11 +361,19 @@ def check_coverage(plan_id: int, procedure_code: str) -> dict:
         }
     Raises: ValueError if plan/procedure combination not found.
     """
-    # Join plan_coverage_rules with procedures to get both coverage and preauth info
+    # Check if passed plan_id is actually a member_id
+    real_plan_id = plan_id
+    plan_check = _supabase.table("plans").select("plan_id").eq("plan_id", plan_id).execute()
+    if not plan_check.data:
+        # Try finding member's plan_id
+        mem_check = _supabase.table("members").select("plan_id").eq("member_id", plan_id).execute()
+        if mem_check.data:
+            real_plan_id = mem_check.data[0]["plan_id"]
+
     res = (
         _supabase.table("plan_coverage_rules")
         .select("*, procedures(description, category, requires_preauth), plans(default_coinsurance_pct, specialist_copay)")
-        .eq("plan_id", plan_id)
+        .eq("plan_id", real_plan_id)
         .eq("procedure_code", procedure_code)
         .single()
         .execute()

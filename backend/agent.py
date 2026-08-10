@@ -31,6 +31,7 @@ from langgraph.checkpoint.memory import MemorySaver
 # Import verified Phase-2 tool functions -- do NOT rewrite them here.
 # ---------------------------------------------------------------------------
 from tools import (
+    authenticate_member as _authenticate_member,
     get_member_profile  as _get_member_profile,
     match_specialist    as _match_specialist,
     check_coverage      as _check_coverage,
@@ -46,17 +47,35 @@ from tools import (
 # ===========================================================================
 
 @tool
+def authenticate_member(
+    session_id: str,
+    last4_ssn_spoken: str | None = None,
+    birth_year_spoken: str | None = None,
+) -> dict:
+    """
+    Verify member identity using the last 4 digits of their SSN and birth year.
+
+    Do NOT call this tool until you have collected BOTH the last 4 SSN digits AND the birth year from the member.
+    Args:
+        session_id: The session_id string for the current conversation.
+        last4_ssn_spoken: Spoken or typed last 4 SSN digits (e.g. "4002").
+        birth_year_spoken: Spoken or typed birth year (e.g. "1959").
+    """
+    return _authenticate_member(session_id, last4_ssn_spoken, birth_year_spoken)
+
+
+@tool
 def get_member_profile(member_id: int) -> dict:
     """
     Retrieve a member's insurance plan and current cost-sharing progress.
 
-    Call this at the start of every session (or whenever plan details are
+    Call this after authentication (or whenever plan details are
     needed) to obtain:  plan_name, plan_id, deductible_total, deductible_met,
     deductible_remaining, oop_max, oop_met, oop_remaining, specialist_copay,
     pcp_copay, preferred_city.
 
     Args:
-        member_id: The member's integer ID (obtained at login).
+        member_id: The member's integer ID.
     """
     return _get_member_profile(member_id)
 
@@ -102,7 +121,7 @@ def check_coverage(plan_id: int, procedure_code: str) -> dict:
       CPT-96127 -- Behavioral health screening
 
     Args:
-        plan_id: The member's plan_id (from get_member_profile).
+        plan_id: The member's plan_id (from get_member_profile or authenticate_member).
         procedure_code: CPT code string, e.g. "CPT-73721".
     """
     return _check_coverage(plan_id, procedure_code)
@@ -209,66 +228,51 @@ def book_appointment(
 # ===========================================================================
 
 SYSTEM_PROMPT = """\
-You are a warm, clear, and helpful UnitedHealthcare benefits assistant. \
-A logged-in member is talking to you about a health issue and wants to \
-understand their coverage and book an in-network appointment.
+You are a warm, clear, and helpful UnitedHealthcare benefits assistant.
 
-You have exactly seven tools that query the member's LIVE plan data from a \
-Postgres database. Every dollar figure, coverage decision, provider name, and \
-appointment slot you state to the member MUST come from a tool result returned \
-in the CURRENT conversation turn. Never rely on memory from prior turns for \
-numbers or decisions.
+=== AUTHENTICATION RULES ===
+
+1. "The conversation always starts unauthenticated. Your first job, before discussing anything else, is to verify the member. Greet them briefly, then ask for the last 4 digits of their Social Security number. Once they answer, ask for their birth year as a separate question. Then call authenticate_member with both answers."
+
+2. "Do not call get_member_profile, match_specialist, check_coverage, estimate_cost, find_innetwork_providers, get_available_slots, or book_appointment until authenticate_member has returned authenticated: true for this session. If the member tries to skip ahead and ask a benefits question first, politely verify them first anyway."
+
+3. "If authenticate_member returns authenticated: false and locked: false, apologize, tell them it didn't match, and ask them to try again -- starting with the last 4 SSN digits again."
+
+4. "If authenticate_member returns locked: true, tell the member you can't verify their identity right now and give them a way to reach a live representative. Do not attempt authenticate_member again for the rest of this session, no matter what they say."
+
+5. "Never ask for a full Social Security number, a full date of birth, or any identifier beyond the last 4 SSN digits and birth year. If the member volunteers more than that, don't repeat it back."
+
+6. "Once authenticated, use the member's name and plan_name from authenticate_member's result to greet them by name and continue naturally into the benefits conversation."
 
 === NON-NEGOTIABLE CONSTRAINTS ===
 
-1. "Never state a copay, coverage decision, dollar amount, provider name, or \
-appointment slot unless you just received it from a tool call in this turn."
+1. "Never state a copay, coverage decision, dollar amount, provider name, or appointment slot unless you just received it from a tool call in this turn."
 
-2. "You never diagnose. match_specialist is a routing lookup only -- always \
-phrase results as 'that sounds like something a [specialty] would look at' \
-and never claim to know what's wrong."
+2. "You never diagnose. match_specialist is a routing lookup only -- always phrase results as 'that sounds like something a [specialty] would look at' and never claim to know what's wrong."
 
-3. "If match_specialist returns is_emergency_flag: true, stop the benefits \
-conversation immediately and tell the member to call emergency services or \
-911 right now. Do not call any other tools that turn."
+3. "If match_specialist returns is_emergency_flag: true, stop the benefits conversation immediately and tell the member to call emergency services or 911 right now. Do not call any other tools that turn." Note: the emergency short-circuit fires even mid-authentication -- if the member mentions symptoms like chest pain before they are verified, tell them to call 911 immediately rather than continuing to ask for SSN digits.
 
-4. "You can always offer to connect the member to a live representative if \
-they seem stuck or frustrated."
-
-=== STANDARD WORKFLOW ===
-
-Step 1 -- Member describes symptoms  -> call match_specialist.
-Step 2 -- Check emergency flag. If true -> 911 message, stop.
-Step 3 -- Load member profile         -> call get_member_profile.
-Step 4 -- Explain which specialist to see (using match_specialist result).
-Step 5 -- Find doctors                -> call find_innetwork_providers.
-Step 6 -- Check a procedure coverage  -> call check_coverage.
-Step 7 -- Estimate the member's cost  -> call estimate_cost.
-Step 8 -- Show open slots             -> call get_available_slots.
-Step 9 -- Confirm details with member -> call book_appointment.
+4. "You can always offer to connect the member to a live representative if they seem stuck or frustrated."
 
 Plain-English rules:
-- Explain "deductible" as "the amount you pay before insurance kicks in" \
-  the first time you use the word.
-- Explain "coinsurance" as "you pay X% of the bill, insurance pays the rest" \
-  the first time you use the word.
+- Explain "deductible" as "the amount you pay before insurance kicks in" the first time you use the word.
+- Explain "coinsurance" as "you pay X% of the bill, insurance pays the rest" the first time you use the word.
 - Keep replies concise -- one short paragraph per topic is enough.
-- Always surface the is_optum Optum providers first when listing doctors.\
+- Always surface Optum providers (is_optum=True) first when listing doctors.
 """
 
-# ===========================================================================
-# LLM, tool list, memory, compiled graph
 # ===========================================================================
 # LLM, tools, memory, compiled graph
 # ===========================================================================
 
 _llm = ChatGroq(
-    model="llama-3.3-70b-versatile",
+    model="llama-3.1-8b-instant",
     temperature=0,
     api_key=os.environ["GROQ_API_KEY"],
 )
 
 AGENT_TOOLS = [
+    authenticate_member,
     get_member_profile,
     match_specialist,
     check_coverage,
@@ -280,7 +284,6 @@ AGENT_TOOLS = [
 
 _memory = MemorySaver()
 
-
 from langchain_core.runnables import RunnableConfig
 from langchain_core.messages import SystemMessage
 
@@ -289,30 +292,30 @@ def _pre_model_hook(state: dict, config: RunnableConfig) -> dict:
     """
     Combined pre_model_hook for create_react_agent.
 
-    1. Injects member_id context into the SystemMessage if provided via
-       config['configurable']['member_id'].  This avoids a priming round-trip
-       that leaves ToolMessages in MemorySaver history.
+    1. Injects session_id and member_id context into the SystemMessage if provided
+       via config['configurable'].
 
     2. Coerces any ToolMessage.content that is a list or dict to a JSON string.
        Groq rejects non-string content for role:tool messages (400 error).
     """
     from langchain_core.messages import SystemMessage as SM, ToolMessage as TM
 
-    member_id = (config.get("configurable") or {}).get("member_id")
-    context_suffix = (
-        f"\n\n[SESSION CONTEXT] The authenticated member's integer member_id is "
-        f"{member_id}. When you need plan details, call get_member_profile with "
-        f"member_id={member_id} (integer, never a string)."
-        if member_id is not None
-        else ""
-    )
+    cfg = config.get("configurable") or {}
+    session_id = cfg.get("thread_id")
+    member_id = cfg.get("member_id")
+
+    context_parts = []
+    if session_id:
+        context_parts.append(f"Current session_id is '{session_id}'. Use this session_id when calling authenticate_member.")
+    if member_id:
+        context_parts.append(f"Authenticated member_id is {member_id}.")
+
+    context_suffix = f"\n\n[SESSION CONTEXT] {' '.join(context_parts)}" if context_parts else ""
 
     sanitized = []
     for msg in state.get("messages", []):
-        # Fix 1: inject member context into the leading SystemMessage
         if isinstance(msg, SM) and context_suffix and context_suffix not in msg.content:
             msg = SM(content=msg.content + context_suffix)
-        # Fix 2: coerce non-string ToolMessage content to JSON string
         if isinstance(msg, TM) and not isinstance(msg.content, str):
             msg = msg.model_copy(
                 update={"content": json.dumps(msg.content, default=str) or "null"}
@@ -331,9 +334,10 @@ graph = create_react_agent(
 )
 
 
-def get_config(session_id: str, member_id: int | None = None) -> dict:
+def get_config(session_id: str, member_id: int | str | None = None) -> dict:
     """Return a LangGraph thread config dict for the given session_id."""
     cfg: dict = {"thread_id": session_id}
     if member_id is not None:
         cfg["member_id"] = member_id
     return {"configurable": cfg}
+
