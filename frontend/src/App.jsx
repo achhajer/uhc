@@ -1,0 +1,395 @@
+import React, { useState, useEffect, useRef } from 'react';
+import './App.css';
+
+const BACKEND_URL = 'http://localhost:8000';
+
+export default function App() {
+  const [sessionId, setSessionId] = useState('');
+  const [transcript, setTranscript] = useState([]);
+  const [liveTranscript, setLiveTranscript] = useState('');
+  const [isListening, setIsListening] = useState(false);
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [memberCardData, setMemberCardData] = useState(null);
+  const [currentStructuredData, setCurrentStructuredData] = useState(null);
+  const [fallbackText, setFallbackText] = useState('');
+  const [speechSupported, setSpeechSupported] = useState(true);
+
+  const recognitionRef = useRef(null);
+  const chatEndRef = useRef(null);
+
+  // 1. On page load: generate session_id immediately
+  useEffect(() => {
+    const newSessionId = crypto.randomUUID();
+    setSessionId(newSessionId);
+
+    // Check SpeechRecognition browser support
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRecognition) {
+      setSpeechSupported(false);
+    }
+  }, []);
+
+  // Scroll transcript to bottom on new messages
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [transcript, liveTranscript]);
+
+  // Helper to determine if a message is part of identity verification
+  const isVerificationExchange = (text) => {
+    if (!text) return false;
+    const lower = text.toLowerCase();
+    return (
+      lower.includes('social security') ||
+      lower.includes('ssn') ||
+      lower.includes('birth year') ||
+      lower.includes('verify your identity') ||
+      /^\d{4}$/.test(text.trim()) ||
+      /\b(19|20)\d{2}\b/.test(text)
+    );
+  };
+
+  // Speak agent reply text using SpeechSynthesis
+  const speakReply = (text) => {
+    if (!('speechSynthesis' in window)) return;
+
+    window.speechSynthesis.cancel(); // cancel any active speech
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.rate = 1.0;
+    utterance.pitch = 1.0;
+
+    utterance.onstart = () => setIsSpeaking(true);
+    utterance.onend = () => setIsSpeaking(false);
+    utterance.onerror = () => setIsSpeaking(false);
+
+    window.speechSynthesis.speak(utterance);
+  };
+
+  // POST utterance to FastAPI backend
+  const sendUtterance = async (text) => {
+    if (!text.trim() || isProcessing) return;
+
+    setIsProcessing(true);
+    setLiveTranscript('');
+
+    const isVerif = isVerificationExchange(text);
+    setTranscript((prev) => [...prev, { role: 'user', text, isVerification: isVerif }]);
+
+    try {
+      const response = await fetch(`${BACKEND_URL}/agent/message`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: sessionId, text }),
+      });
+
+      if (!response.ok) {
+        throw new Error(`Server error (${response.status})`);
+      }
+
+      const data = await response.json();
+      const replyText = data.reply_text || '';
+      const sData = data.structured_data;
+
+      // Handle structured_data
+      if (sData) {
+        if (sData.type === 'member_card') {
+          // Store persistent member card at top of page
+          setMemberCardData(sData);
+        } else {
+          setCurrentStructuredData(sData);
+        }
+      }
+
+      const replyVerif = isVerificationExchange(replyText);
+      setTranscript((prev) => [
+        ...prev,
+        { role: 'assistant', text: replyText, isVerification: replyVerif },
+      ]);
+
+      // Speak reply text out loud
+      speakReply(replyText);
+
+    } catch (err) {
+      console.error('Error contacting backend:', err);
+      const errMsg = 'Sorry, I ran into a connection issue with the server. Please try again.';
+      setTranscript((prev) => [...prev, { role: 'assistant', text: errMsg, isVerification: false }]);
+      speakReply(errMsg);
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  // Start / Stop Microphone Recording
+  const toggleListening = () => {
+    if (isListening) {
+      if (recognitionRef.current) {
+        recognitionRef.current.stop();
+      }
+      setIsListening(false);
+      return;
+    }
+
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRecognition) {
+      alert('Speech recognition is not supported in this browser. Please use Chrome or Edge.');
+      return;
+    }
+
+    window.speechSynthesis.cancel(); // Stop TTS if user starts speaking
+    setIsSpeaking(false);
+
+    const recognition = new SpeechRecognition();
+    recognition.continuous = false;
+    recognition.interimResults = true;
+    recognition.lang = 'en-US';
+
+    recognition.onstart = () => {
+      setIsListening(true);
+      setLiveTranscript('');
+    };
+
+    recognition.onresult = (event) => {
+      let currentText = '';
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        currentText += event.results[i][0].transcript;
+      }
+      setLiveTranscript(currentText);
+    };
+
+    recognition.onerror = (event) => {
+      console.warn('Speech recognition error:', event.error);
+      setIsListening(false);
+    };
+
+    recognition.onend = () => {
+      setIsListening(false);
+      if (liveTranscript.trim()) {
+        sendUtterance(liveTranscript.trim());
+      }
+    };
+
+    recognitionRef.current = recognition;
+    recognition.start();
+  };
+
+  const handleFallbackSubmit = (e) => {
+    e.preventDefault();
+    if (fallbackText.trim()) {
+      sendUtterance(fallbackText.trim());
+      setFallbackText('');
+    }
+  };
+
+  return (
+    <div className="app-container">
+      {/* Header */}
+      <header className="app-header">
+        <div className="brand-section">
+          <div className="brand-icon">UHC</div>
+          <div>
+            <h1 className="brand-title">Benefits & Coverage Voice Agent</h1>
+            <p className="brand-subtitle">Conversational Member Assistant</p>
+          </div>
+        </div>
+        <div className="browser-badge">
+          <span>ℹ️ Works best in Chrome or Edge</span>
+        </div>
+      </header>
+
+      {/* Persistent Member Verification Card (Appears after authentication) */}
+      {memberCardData && (
+        <div className="member-card-header fade-in">
+          <div className="member-info">
+            <div className="member-avatar">
+              {memberCardData.name ? memberCardData.name.charAt(0) : 'U'}
+            </div>
+            <div className="member-details">
+              <h3>{memberCardData.name}</h3>
+              <p>Plan: <strong>{memberCardData.plan_name}</strong> | City: <strong>{memberCardData.preferred_city}</strong></p>
+            </div>
+          </div>
+          <span className="verified-badge">✓ Verified Member</span>
+        </div>
+      )}
+
+      {/* Voice Interaction Control Panel */}
+      <section className="voice-panel">
+        <div className="mic-button-container">
+          <button
+            className={`mic-button ${isListening ? 'listening' : ''} ${!speechSupported ? 'disabled' : ''}`}
+            onClick={toggleListening}
+            title={isListening ? 'Click to stop listening' : 'Click to start speaking'}
+          >
+            {isListening ? '🎙️' : '🎤'}
+          </button>
+        </div>
+
+        <div className="status-indicator">
+          {isListening && <span style={{ color: 'var(--uhc-cyan)' }}>Listening... Speak now</span>}
+          {isProcessing && <span style={{ color: 'var(--uhc-warning)' }}>Thinking & searching tools...</span>}
+          {isSpeaking && (
+            <div className="speaking-waves">
+              <span style={{ color: 'var(--uhc-blue)' }}>Agent speaking...</span>
+              <div className="wave-bar"></div>
+              <div className="wave-bar"></div>
+              <div className="wave-bar"></div>
+            </div>
+          )}
+          {!isListening && !isProcessing && !isSpeaking && (
+            <span>Tap mic to speak your question</span>
+          )}
+        </div>
+
+        {/* Live STT Preview */}
+        {liveTranscript && (
+          <div className="live-stt-preview">
+            "{liveTranscript}"
+          </div>
+        )}
+
+        {/* Text Input Fallback */}
+        <form onSubmit={handleFallbackSubmit} className="fallback-input-form">
+          <input
+            type="text"
+            className="fallback-input"
+            placeholder="Type your message here if you prefer not to speak..."
+            value={fallbackText}
+            onChange={(e) => setFallbackText(e.target.value)}
+            disabled={isListening || isProcessing}
+          />
+          <button type="submit" className="send-btn" disabled={isListening || isProcessing}>
+            Send
+          </button>
+        </form>
+      </section>
+
+      {/* Dynamic Tool Result Cards */}
+      {currentStructuredData && (
+        <section className="cards-container fade-in">
+          {/* Provider List Card */}
+          {currentStructuredData.type === 'find_innetwork_providers' && Array.isArray(currentStructuredData.data) && (
+            <div className="card">
+              <div className="card-title">🩺 In-Network Specialists Found</div>
+              <div className="providers-grid">
+                {currentStructuredData.data.map((prov) => (
+                  <div key={prov.provider_id} className="provider-item">
+                    <div className="provider-name">{prov.name}</div>
+                    <div className="provider-address">{prov.address} ({prov.city})</div>
+                    {prov.is_optum && <span className="optum-badge">Optum In-Network</span>}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Cost Breakdown Card */}
+          {currentStructuredData.type === 'estimate_cost' && currentStructuredData.data && (
+            <div className="card">
+              <div className="card-title">💰 Estimated Cost Breakdown</div>
+              <p style={{ fontSize: '0.875rem', color: 'var(--uhc-text-secondary)' }}>
+                Procedure: <strong>{currentStructuredData.data.procedure_code}</strong>
+              </p>
+              <div className="cost-split-grid">
+                <div className="cost-box member">
+                  <div className="cost-label">Member Pays</div>
+                  <div className="cost-amount">${currentStructuredData.data.member_pays?.toFixed(2)}</div>
+                  <span style={{ fontSize: '0.75rem', color: '#991b1b' }}>Out of Pocket</span>
+                </div>
+                <div className="cost-box insurer">
+                  <div className="cost-label">Insurer Pays</div>
+                  <div className="cost-amount">${currentStructuredData.data.insurer_pays?.toFixed(2)}</div>
+                  <span style={{ fontSize: '0.75rem', color: '#166534' }}>Covered by Plan</span>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Booking Confirmation Card */}
+          {currentStructuredData.type === 'book_appointment' && currentStructuredData.data && (
+            <div className="card booking-card">
+              <div className="card-title" style={{ color: '#065f46' }}>
+                ✅ Appointment Confirmed!
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                <div className="booking-detail-row">
+                  <span>Confirmation ID:</span>
+                  <strong>#{currentStructuredData.data.appointment_id}</strong>
+                </div>
+                <div className="booking-detail-row">
+                  <span>Provider:</span>
+                  <strong>{currentStructuredData.data.confirmation_details?.provider_name}</strong>
+                </div>
+                <div className="booking-detail-row">
+                  <span>Date & Time:</span>
+                  <strong>{new Date(currentStructuredData.data.confirmation_details?.datetime).toLocaleString()}</strong>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Open Slots List */}
+          {currentStructuredData.type === 'get_available_slots' && Array.isArray(currentStructuredData.data) && (
+            <div className="card">
+              <div className="card-title">📅 Available Appointment Slots</div>
+              <div className="slots-flex">
+                {currentStructuredData.data.map((slot) => (
+                  <div key={slot.slot_id} className="slot-pill">
+                    {new Date(slot.datetime).toLocaleString([], {
+                      weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'
+                    })}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Coverage Details Card */}
+          {currentStructuredData.type === 'check_coverage' && currentStructuredData.data && (
+            <div className="card">
+              <div className="card-title">📋 Coverage & Plan Rules</div>
+              <div className="coverage-badge-row">
+                <span className={`cov-tag ${currentStructuredData.data.is_covered ? 'covered' : ''}`}>
+                  {currentStructuredData.data.is_covered ? '✓ Covered' : '✕ Not Covered'}
+                </span>
+                {currentStructuredData.data.requires_preauth && (
+                  <span className="cov-tag preauth">⚠️ Pre-authorization Required</span>
+                )}
+              </div>
+              <p style={{ fontSize: '0.9rem', marginTop: '6px' }}>
+                <strong>{currentStructuredData.data.description}</strong> ({currentStructuredData.data.procedure_code})
+              </p>
+              <p style={{ fontSize: '0.85rem', color: 'var(--uhc-text-secondary)', marginTop: '4px' }}>
+                Cost Sharing: {currentStructuredData.data.copay_amount ? `$${currentStructuredData.data.copay_amount} Copay` : `${currentStructuredData.data.coinsurance_pct}% Coinsurance`}
+              </p>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Full Conversation History Transcript */}
+      <section className="transcript-section">
+        <h2 className="transcript-header">💬 Conversation History</h2>
+        <div className="chat-history">
+          {transcript.length === 0 ? (
+            <p style={{ fontStyle: 'italic', color: 'var(--uhc-text-muted)', fontSize: '0.875rem' }}>
+              Your conversation will appear here. Press the mic button to get started.
+            </p>
+          ) : (
+            transcript.map((msg, idx) => (
+              <div
+                key={idx}
+                className={`chat-bubble ${msg.role} ${msg.isVerification ? 'de-emphasized' : ''}`}
+              >
+                <div style={{ fontWeight: 600, fontSize: '0.75rem', marginBottom: '4px', opacity: 0.8 }}>
+                  {msg.role === 'user' ? 'You' : 'Voice Agent'}
+                </div>
+                {msg.text}
+              </div>
+            ))
+          )}
+          <div ref={chatEndRef} />
+        </div>
+      </section>
+    </div>
+  );
+}

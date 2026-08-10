@@ -1,0 +1,449 @@
+/* App Layout & Components Styling */
+
+.app-container {
+  max-width: 900px;
+  margin: 0 auto;
+  padding: 20px 16px 40px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+/* Header */
+.app-header {
+  background: linear-gradient(135deg, var(--uhc-navy), var(--uhc-navy-dark));
+  color: #ffffff;
+  padding: 20px 24px;
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-md);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.brand-section {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.brand-icon {
+  width: 42px;
+  height: 42px;
+  background: var(--uhc-cyan);
+  border-radius: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 22px;
+  color: #fff;
+  font-weight: bold;
+}
+
+.brand-title {
+  font-size: 1.25rem;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.brand-subtitle {
+  font-size: 0.825rem;
+  color: rgba(255, 255, 255, 0.75);
+}
+
+.browser-badge {
+  background: rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  color: #ffffff;
+  padding: 6px 12px;
+  border-radius: 20px;
+  font-size: 0.75rem;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Persistent Member Card */
+.member-card-header {
+  background: var(--uhc-success-bg);
+  border: 1.5px solid #a7f3d0;
+  border-radius: var(--radius-md);
+  padding: 14px 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  box-shadow: var(--shadow-sm);
+}
+
+.member-info {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.member-avatar {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: var(--uhc-success);
+  color: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  font-size: 1.1rem;
+}
+
+.member-details h3 {
+  font-size: 1rem;
+  color: #065f46;
+  margin-bottom: 2px;
+}
+
+.member-details p {
+  font-size: 0.825rem;
+  color: #047857;
+}
+
+.verified-badge {
+  background: var(--uhc-success);
+  color: #fff;
+  padding: 4px 10px;
+  border-radius: 12px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+/* Voice Interaction Panel */
+.voice-panel {
+  background: var(--uhc-card-bg);
+  border-radius: var(--radius-lg);
+  padding: 28px 24px;
+  box-shadow: var(--shadow-md);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 20px;
+  border: 1px solid var(--uhc-border);
+  text-align: center;
+}
+
+.mic-button-container {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.mic-button {
+  width: 80px;
+  height: 80px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, var(--uhc-blue), var(--uhc-navy));
+  color: #ffffff;
+  font-size: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 6px 20px rgba(0, 38, 119, 0.25);
+  transition: all 0.25s ease;
+}
+
+.mic-button:hover {
+  transform: scale(1.05);
+  box-shadow: 0 8px 24px rgba(0, 38, 119, 0.35);
+}
+
+.mic-button.listening {
+  background: linear-gradient(135deg, var(--uhc-cyan), var(--uhc-blue));
+  animation: pulse-ring 1.5s infinite;
+}
+
+.mic-button.disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.status-indicator {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--uhc-navy);
+}
+
+.speaking-waves {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+}
+
+.wave-bar {
+  width: 4px;
+  background: var(--uhc-cyan);
+  border-radius: 2px;
+  animation: speaking-wave 1s ease-in-out infinite;
+}
+
+.wave-bar:nth-child(2) { animation-delay: 0.2s; }
+.wave-bar:nth-child(3) { animation-delay: 0.4s; }
+
+.live-stt-preview {
+  font-size: 1rem;
+  color: var(--uhc-blue);
+  font-style: italic;
+  min-height: 24px;
+}
+
+/* Fallback Chat Bar */
+.fallback-input-form {
+  display: flex;
+  width: 100%;
+  max-width: 560px;
+  gap: 8px;
+}
+
+.fallback-input {
+  flex: 1;
+  padding: 10px 16px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--uhc-border);
+  font-size: 0.9rem;
+  background: var(--uhc-bg);
+}
+
+.fallback-input:focus {
+  outline: 2px solid var(--uhc-cyan);
+  background: #fff;
+}
+
+.send-btn {
+  background: var(--uhc-navy);
+  color: #fff;
+  padding: 10px 20px;
+  border-radius: var(--radius-sm);
+  font-weight: 600;
+  font-size: 0.9rem;
+  transition: background 0.2s ease;
+}
+
+.send-btn:hover {
+  background: var(--uhc-navy-dark);
+}
+
+/* Structured Data Cards */
+.cards-container {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.card {
+  background: var(--uhc-card-bg);
+  border: 1px solid var(--uhc-border);
+  border-radius: var(--radius-md);
+  padding: 20px;
+  box-shadow: var(--shadow-md);
+}
+
+.card-title {
+  font-size: 1.05rem;
+  font-weight: 700;
+  color: var(--uhc-navy);
+  margin-bottom: 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Provider Cards */
+.providers-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 14px;
+}
+
+.provider-item {
+  background: #f8fafc;
+  border: 1px solid var(--uhc-border);
+  border-radius: var(--radius-sm);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  position: relative;
+}
+
+.provider-name {
+  font-weight: 700;
+  color: var(--uhc-navy);
+  font-size: 0.95rem;
+}
+
+.provider-address {
+  font-size: 0.825rem;
+  color: var(--uhc-text-secondary);
+}
+
+.optum-badge {
+  align-self: flex-start;
+  background: var(--uhc-optum-bg);
+  color: var(--uhc-optum-orange);
+  border: 1px solid #ffcc80;
+  padding: 2px 8px;
+  border-radius: 10px;
+  font-size: 0.725rem;
+  font-weight: 700;
+  margin-top: 4px;
+}
+
+/* Cost Breakdown Card */
+.cost-split-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+  margin-top: 12px;
+}
+
+.cost-box {
+  border-radius: var(--radius-sm);
+  padding: 16px;
+  text-align: center;
+}
+
+.cost-box.member {
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+}
+
+.cost-box.insurer {
+  background: #f0fdf4;
+  border: 1px solid #bbf7d0;
+}
+
+.cost-amount {
+  font-size: 1.6rem;
+  font-weight: 800;
+  margin: 6px 0;
+}
+
+.cost-box.member .cost-amount { color: #dc2626; }
+.cost-box.insurer .cost-amount { color: #16a34a; }
+
+.cost-label {
+  font-size: 0.8rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  color: var(--uhc-text-secondary);
+}
+
+/* Booking Confirmation Card */
+.booking-card {
+  background: linear-gradient(135deg, #ecfdf5, #ffffff);
+  border: 1.5px solid #a7f3d0;
+}
+
+.booking-detail-row {
+  display: flex;
+  justify-content: space-between;
+  padding: 8px 0;
+  border-bottom: 1px dashed #e2e8f0;
+  font-size: 0.9rem;
+}
+
+/* Slots List */
+.slots-flex {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.slot-pill {
+  background: #f1f5f9;
+  border: 1px solid #cbd5e1;
+  padding: 8px 14px;
+  border-radius: var(--radius-sm);
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--uhc-navy);
+}
+
+/* Coverage Card */
+.coverage-badge-row {
+  display: flex;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.cov-tag {
+  padding: 4px 10px;
+  border-radius: 12px;
+  font-weight: 600;
+  font-size: 0.8rem;
+}
+
+.cov-tag.covered { background: #d1fae5; color: #065f46; }
+.cov-tag.preauth { background: #fef3c7; color: #92400e; }
+
+/* Transcript Log */
+.transcript-section {
+  background: var(--uhc-card-bg);
+  border-radius: var(--radius-lg);
+  padding: 24px;
+  box-shadow: var(--shadow-md);
+  border: 1px solid var(--uhc-border);
+}
+
+.transcript-header {
+  font-size: 1rem;
+  font-weight: 700;
+  color: var(--uhc-navy);
+  margin-bottom: 16px;
+}
+
+.chat-history {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-height: 420px;
+  overflow-y: auto;
+  padding-right: 6px;
+}
+
+.chat-bubble {
+  padding: 12px 16px;
+  border-radius: var(--radius-md);
+  max-width: 85%;
+  font-size: 0.925rem;
+  line-height: 1.45;
+}
+
+.chat-bubble.user {
+  align-self: flex-end;
+  background: var(--uhc-blue);
+  color: #ffffff;
+  border-bottom-right-radius: 4px;
+}
+
+.chat-bubble.assistant {
+  align-self: flex-start;
+  background: #f1f5f9;
+  color: var(--uhc-text-primary);
+  border: 1px solid #e2e8f0;
+  border-bottom-left-radius: 4px;
+}
+
+/* De-emphasized Verification Exchange */
+.chat-bubble.de-emphasized {
+  opacity: 0.65;
+  font-size: 0.85rem;
+  background: #f8fafc;
+  border-style: dashed;
+}
