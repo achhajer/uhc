@@ -1,0 +1,505 @@
+"""
+tools.py — Supabase-backed tool functions for the Benefits & Coverage Voice Agent.
+
+Every function returns a plain dict.  The LangGraph agent will call these
+as tool nodes; the LLM must NEVER state a dollar figure, coverage decision,
+or provider name that did not come from one of these functions in the same
+turn.
+
+Environment variables expected (loaded from backend/.env via dotenv or shell):
+    SUPABASE_URL
+    SUPABASE_KEY   (service-role key)
+"""
+
+from __future__ import annotations
+
+import os
+from datetime import datetime, timedelta, timezone
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), ".env"))
+except ImportError:
+    pass
+
+from supabase import create_client, Client
+
+# ---------------------------------------------------------------------------
+# Supabase client (module-level singleton)
+# ---------------------------------------------------------------------------
+_supabase: Client = create_client(
+    os.environ["SUPABASE_URL"],
+    os.environ["SUPABASE_KEY"],
+)
+
+# ---------------------------------------------------------------------------
+# Emergency keyword shortlist — checked BEFORE the DB keyword lookup.
+# Any symptom description containing one of these phrases triggers the flag,
+# even if it doesn't match a DB keyword exactly.
+# ---------------------------------------------------------------------------
+_EMERGENCY_PHRASES: list[str] = [
+    "chest pain",
+    "chest tightness",
+    "difficulty breathing",
+    "can't breathe",
+    "cannot breathe",
+    "shortness of breath",
+    "stroke",
+    "face drooping",
+    "arm weakness",
+    "speech difficulty",
+    "severe bleeding",
+    "uncontrolled bleeding",
+    "unconscious",
+    "not breathing",
+    "heart attack",
+    "crushing pressure",
+]
+
+
+# ---------------------------------------------------------------------------
+# 1. get_member_profile
+# ---------------------------------------------------------------------------
+def get_member_profile(member_id: int) -> dict:
+    """
+    Return the member's plan name and cost-sharing progress.
+
+    Returns:
+        {
+          member_id, name, email, preferred_city,
+          plan_id, plan_name,
+          deductible_total, deductible_met, deductible_remaining,
+          oop_max, oop_met, oop_remaining,
+          default_coinsurance_pct, specialist_copay, pcp_copay
+        }
+    Raises: ValueError if member not found.
+    """
+    res = (
+        _supabase.table("members")
+        .select("*, plans(*)")
+        .eq("member_id", member_id)
+        .single()
+        .execute()
+    )
+    m = res.data
+    if not m:
+        raise ValueError(f"Member {member_id} not found.")
+
+    plan = m["plans"]
+    deductible_total = float(plan["deductible_total"])
+    deductible_met   = float(m["deductible_met"])
+    oop_max          = float(plan["oop_max"])
+    oop_met          = float(m["oop_met"])
+
+    return {
+        "member_id":              m["member_id"],
+        "name":                   m["name"],
+        "email":                  m["email"],
+        "preferred_city":         m["preferred_city"],
+        "plan_id":                plan["plan_id"],
+        "plan_name":              plan["plan_name"],
+        "deductible_total":       deductible_total,
+        "deductible_met":         deductible_met,
+        "deductible_remaining":   max(0.0, deductible_total - deductible_met),
+        "oop_max":                oop_max,
+        "oop_met":                oop_met,
+        "oop_remaining":          max(0.0, oop_max - oop_met),
+        "default_coinsurance_pct": float(plan["default_coinsurance_pct"]),
+        "specialist_copay":       float(plan["specialist_copay"]),
+        "pcp_copay":              float(plan["pcp_copay"]),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 2. match_specialist
+# ---------------------------------------------------------------------------
+def match_specialist(symptom_description: str) -> dict:
+    """
+    Map a free-text symptom description to a specialist type.
+
+    Algorithm:
+      1. Check _EMERGENCY_PHRASES first (hardcoded, case-insensitive).
+         If any phrase is a substring of the description, set
+         is_emergency_flag = True and use that phrase to look up specialty
+         in the DB (if found), or default to 'Emergency Medicine'.
+      2. Then scan all DB keywords (fetched once) for substring matches
+         against the description.  First match wins.
+      3. If nothing matches, return specialty = 'General Practice' and
+         is_emergency_flag = False.
+
+    Returns:
+        {
+          specialty,          # e.g. "Cardiology"
+          matched_keyword,    # what triggered the match (or None)
+          is_emergency_flag,  # bool
+          disclaimer          # standard advisory text
+        }
+    """
+    desc_lower = symptom_description.lower()
+
+    # --- Step 1: emergency pre-check ---
+    emergency_triggered = any(phrase in desc_lower for phrase in _EMERGENCY_PHRASES)
+
+    # --- Step 2: fetch all keywords from DB (small table, ~20 rows) ---
+    kw_res = _supabase.table("symptom_specialty_map").select("*").execute()
+    keywords: list[dict] = kw_res.data  # [{keyword, specialty, is_emergency}, ...]
+
+    matched_specialty: str | None = None
+    matched_keyword:   str | None = None
+    db_emergency_flag: bool        = False
+
+    for row in keywords:
+        if row["keyword"] in desc_lower:
+            matched_specialty = row["specialty"]
+            matched_keyword   = row["keyword"]
+            db_emergency_flag = row["is_emergency"]
+            break
+
+    is_emergency_flag = emergency_triggered or db_emergency_flag
+
+    # Determine final specialty
+    if is_emergency_flag and matched_specialty is None:
+        # Emergency phrase hit but no DB keyword match — send to Cardiology/ED
+        specialty = "Emergency Medicine"
+    elif matched_specialty:
+        specialty = matched_specialty
+    else:
+        specialty = "General Practice"
+
+    disclaimer = (
+        "⚠️  CALL 911 IMMEDIATELY — do not wait for an appointment."
+        if is_emergency_flag
+        else (
+            "This is an informational recommendation only and does not "
+            "constitute medical advice. Please consult a licensed physician."
+        )
+    )
+
+    return {
+        "specialty":          specialty,
+        "matched_keyword":    matched_keyword,
+        "is_emergency_flag":  is_emergency_flag,
+        "disclaimer":         disclaimer,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 3. check_coverage
+# ---------------------------------------------------------------------------
+def check_coverage(plan_id: int, procedure_code: str) -> dict:
+    """
+    Look up whether a procedure is covered under a plan, and what the
+    member's cost-sharing obligation is (copay or coinsurance).
+
+    Returns:
+        {
+          plan_id, procedure_code, description, category,
+          is_covered, requires_preauth,
+          copay_amount,       # None if coinsurance applies instead
+          coinsurance_pct,    # None if copay applies instead
+          cost_sharing_type   # "copay" | "coinsurance"
+        }
+    Raises: ValueError if plan/procedure combination not found.
+    """
+    # Join plan_coverage_rules with procedures to get both coverage and preauth info
+    res = (
+        _supabase.table("plan_coverage_rules")
+        .select("*, procedures(description, category, requires_preauth), plans(default_coinsurance_pct, specialist_copay)")
+        .eq("plan_id", plan_id)
+        .eq("procedure_code", procedure_code)
+        .single()
+        .execute()
+    )
+    rule = res.data
+    if not rule:
+        raise ValueError(
+            f"No coverage rule found for plan_id={plan_id}, "
+            f"procedure_code={procedure_code}."
+        )
+
+    proc  = rule["procedures"]
+    plan  = rule["plans"]
+
+    # Resolve effective copay / coinsurance
+    # copay_override takes priority; if null, fall back to plan's specialist_copay.
+    # coinsurance_override takes priority over plan default.
+    copay_override        = rule["copay_override"]
+    coinsurance_override  = rule["coinsurance_override"]
+
+    if copay_override is not None:
+        # This procedure has a flat copay
+        copay_amount       = float(copay_override)
+        coinsurance_pct    = None
+        cost_sharing_type  = "copay"
+    elif coinsurance_override is not None:
+        # Percentage-based cost sharing
+        copay_amount       = None
+        coinsurance_pct    = float(coinsurance_override)
+        cost_sharing_type  = "coinsurance"
+    else:
+        # No override — use plan default specialist_copay as fallback
+        copay_amount       = float(plan["specialist_copay"])
+        coinsurance_pct    = None
+        cost_sharing_type  = "copay"
+
+    return {
+        "plan_id":           plan_id,
+        "procedure_code":    procedure_code,
+        "description":       proc["description"],
+        "category":          proc["category"],
+        "is_covered":        rule["is_covered"],
+        "requires_preauth":  proc["requires_preauth"],
+        "copay_amount":      copay_amount,
+        "coinsurance_pct":   coinsurance_pct,
+        "cost_sharing_type": cost_sharing_type,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 4. estimate_cost
+# ---------------------------------------------------------------------------
+def estimate_cost(
+    member_id: int,
+    procedure_code: str,
+    estimated_total_cost: float,
+) -> dict:
+    """
+    Calculate the member's out-of-pocket responsibility for one service.
+
+    Formula (applied in order):
+    ─────────────────────────────────────────────────────────────────────────
+    1. deductible_remaining = deductible_total - deductible_met   (≥ 0)
+    2. deductible_applied   = min(estimated_total_cost, deductible_remaining)
+       cost_after_deductible = estimated_total_cost - deductible_applied
+
+    3a. If coverage rule uses a COPAY:
+          member_copay_portion = copay_amount   (fixed, does not scale)
+          insurer_pays = cost_after_deductible - member_copay_portion
+                         (clamped to ≥ 0)
+
+    3b. If coverage rule uses COINSURANCE:
+          member_coinsurance = cost_after_deductible × (coinsurance_pct / 100)
+          insurer_pays       = cost_after_deductible - member_coinsurance
+
+    4. member_pays = deductible_applied + member_share_of_post_deductible
+       Apply OOP-max cap: if (oop_met + member_pays) > oop_max,
+         cap member_pays so total oop_met does not exceed oop_max.
+    ─────────────────────────────────────────────────────────────────────────
+
+    Returns:
+        {
+          estimated_total_cost,
+          deductible_applied,
+          deductible_remaining_after,
+          member_pays,
+          insurer_pays,
+          oop_cap_applied,           # bool — True if OOP max capped the bill
+          cost_sharing_type          # "copay" | "coinsurance"
+        }
+    """
+    # Fetch member profile (includes plan details)
+    profile  = get_member_profile(member_id)
+    plan_id  = profile["plan_id"]
+    coverage = check_coverage(plan_id, procedure_code)
+
+    if not coverage["is_covered"]:
+        return {
+            "estimated_total_cost":        estimated_total_cost,
+            "deductible_applied":           0.0,
+            "deductible_remaining_after":   profile["deductible_remaining"],
+            "member_pays":                  estimated_total_cost,
+            "insurer_pays":                 0.0,
+            "oop_cap_applied":              False,
+            "cost_sharing_type":            "not_covered",
+            "note":                         "Procedure is not covered under this plan.",
+        }
+
+    deductible_remaining = profile["deductible_remaining"]
+    oop_remaining        = profile["oop_remaining"]
+
+    # Step 1-2: deductible
+    deductible_applied   = min(estimated_total_cost, deductible_remaining)
+    cost_after_deductible = estimated_total_cost - deductible_applied
+
+    # Step 3: member's share of post-deductible cost
+    cost_sharing_type = coverage["cost_sharing_type"]
+    if cost_sharing_type == "copay":
+        copay_amount              = coverage["copay_amount"] or 0.0
+        member_post_ded_share     = min(copay_amount, cost_after_deductible)
+        insurer_pays              = max(0.0, cost_after_deductible - member_post_ded_share)
+    else:  # coinsurance
+        coinsurance_pct           = coverage["coinsurance_pct"] or 0.0
+        member_post_ded_share     = cost_after_deductible * (coinsurance_pct / 100.0)
+        insurer_pays              = cost_after_deductible - member_post_ded_share
+
+    # Step 4: gross member total before OOP cap
+    member_pays_gross = deductible_applied + member_post_ded_share
+
+    # Apply OOP-max cap
+    oop_cap_applied = False
+    if member_pays_gross > oop_remaining:
+        member_pays_gross = oop_remaining
+        # Recalculate insurer share after cap
+        insurer_pays      = estimated_total_cost - member_pays_gross
+        oop_cap_applied   = True
+
+    member_pays = round(member_pays_gross, 2)
+    insurer_pays = round(insurer_pays, 2)
+
+    return {
+        "estimated_total_cost":       round(estimated_total_cost, 2),
+        "deductible_applied":          round(deductible_applied, 2),
+        "deductible_remaining_after":  round(max(0.0, deductible_remaining - deductible_applied), 2),
+        "member_pays":                 member_pays,
+        "insurer_pays":                insurer_pays,
+        "oop_cap_applied":             oop_cap_applied,
+        "cost_sharing_type":           cost_sharing_type,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 5. find_innetwork_providers
+# ---------------------------------------------------------------------------
+def find_innetwork_providers(specialty: str, city: str) -> list[dict]:
+    """
+    Return in-network providers matching the given specialty and city.
+
+    Matching is case-insensitive exact match on both specialty and city.
+
+    Returns list of:
+        { provider_id, name, specialty, city, address, is_optum }
+    """
+    res = (
+        _supabase.table("providers")
+        .select("provider_id, name, specialty, city, address, is_optum")
+        .ilike("specialty", specialty)
+        .ilike("city", city)
+        .eq("in_network", True)
+        .order("is_optum", desc=True)   # Optum providers listed first
+        .execute()
+    )
+    return res.data or []
+
+
+# ---------------------------------------------------------------------------
+# 6. get_available_slots
+# ---------------------------------------------------------------------------
+def get_available_slots(provider_id: int, date_range_days: int = 7) -> list[dict]:
+    """
+    Return open appointment slots for a provider within the next N days.
+
+    Returns list of:
+        { slot_id, provider_id, datetime }
+    Ordered by datetime ascending.
+    """
+    now     = datetime.now(timezone.utc)
+    cutoff  = now + timedelta(days=date_range_days)
+
+    res = (
+        _supabase.table("appointment_slots")
+        .select("slot_id, provider_id, datetime")
+        .eq("provider_id", provider_id)
+        .eq("is_booked", False)
+        .gte("datetime", now.isoformat())
+        .lte("datetime", cutoff.isoformat())
+        .order("datetime")
+        .execute()
+    )
+    return res.data or []
+
+
+# ---------------------------------------------------------------------------
+# 7. book_appointment
+# ---------------------------------------------------------------------------
+def book_appointment(
+    member_id:      int,
+    provider_id:    int,
+    slot_id:        int,
+    procedure_code: str | None = None,
+) -> dict:
+    """
+    Book an appointment:
+      1. Verify the slot still exists and is not already booked.
+      2. Insert into appointments (status = 'scheduled').
+      3. Flip appointment_slots.is_booked = True.
+
+    Returns:
+        {
+          appointment_id,
+          member_id,
+          provider_id,
+          slot_id,
+          procedure_code,
+          status,
+          confirmation_details: { datetime, provider_name, member_name }
+        }
+    Raises:
+        ValueError — slot already booked or not found.
+    """
+    # --- Guard: verify slot availability atomically-ish ---
+    slot_res = (
+        _supabase.table("appointment_slots")
+        .select("slot_id, provider_id, datetime, is_booked")
+        .eq("slot_id", slot_id)
+        .single()
+        .execute()
+    )
+    slot = slot_res.data
+    if not slot:
+        raise ValueError(f"Slot {slot_id} not found.")
+    if slot["is_booked"]:
+        raise ValueError(f"Slot {slot_id} is already booked. Please choose another slot.")
+    if slot["provider_id"] != provider_id:
+        raise ValueError(
+            f"Slot {slot_id} belongs to provider {slot['provider_id']}, "
+            f"not provider {provider_id}."
+        )
+
+    # --- Insert appointment ---
+    appt_res = (
+        _supabase.table("appointments")
+        .insert({
+            "member_id":      member_id,
+            "provider_id":    provider_id,
+            "slot_id":        slot_id,
+            "procedure_code": procedure_code,
+            "status":         "scheduled",
+        })
+        .execute()
+    )
+    appt = appt_res.data[0]
+
+    # --- Mark slot as booked ---
+    _supabase.table("appointment_slots").update({"is_booked": True}).eq(
+        "slot_id", slot_id
+    ).execute()
+
+    # --- Fetch confirmation details ---
+    provider_res = (
+        _supabase.table("providers")
+        .select("name")
+        .eq("provider_id", provider_id)
+        .single()
+        .execute()
+    )
+    member_res = (
+        _supabase.table("members")
+        .select("name")
+        .eq("member_id", member_id)
+        .single()
+        .execute()
+    )
+
+    return {
+        "appointment_id":   appt["appointment_id"],
+        "member_id":        member_id,
+        "provider_id":      provider_id,
+        "slot_id":          slot_id,
+        "procedure_code":   procedure_code,
+        "status":           appt["status"],
+        "confirmation_details": {
+            "datetime":       slot["datetime"],
+            "provider_name":  provider_res.data["name"],
+            "member_name":    member_res.data["name"],
+        },
+    }
