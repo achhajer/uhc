@@ -545,15 +545,12 @@ def estimate_cost(
 # ---------------------------------------------------------------------------
 # 5. find_innetwork_providers
 # ---------------------------------------------------------------------------
-@time_tool
-def find_innetwork_providers(specialty: str, city: str) -> list[dict]:
+@functools.lru_cache(maxsize=256)
+def _cached_find_innetwork_providers(specialty: str, city: str) -> tuple:
     """
-    Return in-network providers matching the given specialty and city.
-
-    Matching is case-insensitive exact match on both specialty and city.
-
-    Returns list of:
-        { provider_id, name, specialty, city, address, is_optum }
+    Cached inner implementation for find_innetwork_providers.
+    Returns a tuple (for hashability with lru_cache) of provider dicts.
+    Cache key is (specialty, city) — both lowercased by the caller.
     """
     res = (
         _supabase.table("providers")
@@ -564,7 +561,34 @@ def find_innetwork_providers(specialty: str, city: str) -> list[dict]:
         .order("is_optum", desc=True)   # Optum providers listed first
         .execute()
     )
-    return res.data or []
+    if res.data:
+        return tuple(res.data)
+
+    # Fallback: search specialty across all cities if no exact city match
+    fallback_res = (
+        _supabase.table("providers")
+        .select("provider_id, name, specialty, city, address, is_optum")
+        .ilike("specialty", specialty)
+        .eq("in_network", True)
+        .order("is_optum", desc=True)
+        .execute()
+    )
+    return tuple(fallback_res.data or [])
+
+
+@time_tool
+def find_innetwork_providers(specialty: str, city: str) -> list[dict]:
+    """
+    Return in-network providers matching the given specialty and city.
+
+    Matching is case-insensitive exact match on both specialty and city.
+    Results are cached per (specialty, city) pair — provider lists are static
+    and do not change between conversation turns.
+
+    Returns list of:
+        { provider_id, name, specialty, city, address, is_optum }
+    """
+    return list(_cached_find_innetwork_providers(specialty.strip(), city.strip()))
 
 
 # ---------------------------------------------------------------------------

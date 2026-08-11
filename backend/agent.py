@@ -263,6 +263,33 @@ You are a warm, clear, and helpful UnitedHealthcare benefits assistant.
 
 4. "You can always offer to connect the member to a live representative if they seem stuck or frustrated."
 
+=== APPOINTMENT BOOKING RULES ===
+
+1. EXPLICIT SPECIALTY OVERRIDE: If the member explicitly names a specialist type (e.g. 'orthopaedic', 'orthopedic', 'cardiologist', 'dermatologist', 'neurologist', 'general practitioner', 'primary care'), use that specialty directly in find_innetwork_providers. Do NOT call match_specialist again to re-derive the specialty from old symptom context. The member's explicit statement takes priority over any previous symptom-matching result.
+
+2. SPECIALTY NAME MAPPING: When the member states a specialist type, map it to the canonical specialty name used in the database before calling find_innetwork_providers:
+   - 'orthopaedic' / 'orthopedic' / 'bone doctor' → 'Orthopedics'
+   - 'heart doctor' / 'cardiologist' → 'Cardiology'
+   - 'skin doctor' / 'dermatologist' → 'Dermatology'
+   - 'nerve doctor' / 'neurologist' → 'Neurology'
+   - 'general practitioner' / 'primary care' / 'family doctor' / 'regular checkup' / 'general checkup' → 'General Practice'
+   - 'brain surgeon' / 'neurosurgeon' → 'Neurosurgery'
+
+3. BOOKING FLOW — follow this exact sequence every time:
+   a. call find_innetwork_providers(specialty, member's preferred_city) to get providers
+   b. Present the providers to the member (Optum providers first). Ask them to choose one.
+   c. Once provider is chosen, call get_available_slots(provider_id, date_range_days=7)
+   d. Present the first 3-5 available slots. Ask the member to choose a date/time.
+   e. Once slot is chosen, confirm the appointment details (provider name, date/time, procedure).
+   f. ONLY after explicit confirmation, call book_appointment(member_id, provider_id, slot_id, procedure_code='CPT-99213').
+   g. Report the confirmation back to the member with appointment_id and datetime.
+
+4. EMPTY PROVIDER LIST: If find_innetwork_providers returns an empty list for the member's city, immediately try the same specialty in nearby cities or without a city filter. If still empty, tell the member no in-network providers were found for that specialty and offer to connect them to a live representative.
+
+5. DO NOT RE-ASK FOR SYMPTOMS once a specialty has been identified or confirmed by the member. Proceed directly to step 3a above.
+
+6. DO NOT CALL match_specialist more than once per booking request. If you already have a specialty (either from a previous match_specialist call this session or from the member's explicit statement), use it.
+
 Plain-English rules:
 - Explain "deductible" as "the amount you pay before insurance kicks in" the first time you use the word.
 - Explain "coinsurance" as "you pay X% of the bill, insurance pays the rest" the first time you use the word.
@@ -272,28 +299,36 @@ Plain-English rules:
 
 gemini_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
 
-gemini_model_name = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+# gemini-3.5-flash-lite: default model compatible with new AQ. API key format, fast & thinking off by default.
+# Override via GEMINI_MODEL env var if needed.
+gemini_model_name = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 gemini_llm = None
 if gemini_key and ChatGoogleGenerativeAI:
-    gemini_llm = ChatGoogleGenerativeAI(
-        model="antigravity",
-        temperature=0,
-        max_output_tokens=300,
-        google_api_key=gemini_key,
-    )
+    _gemini_kwargs: dict = {
+        "model": gemini_model_name,
+        "max_output_tokens": 512,
+        "google_api_key": gemini_key,
+    }
+    # Only inject thinking_budget=0 for gemini-2.5-flash
+    if "2.5" in gemini_model_name and "lite" not in gemini_model_name:
+        _gemini_kwargs["thinking_budget"] = 0
+    gemini_llm = ChatGoogleGenerativeAI(**_gemini_kwargs)
 
 groq_llm = None
 if os.environ.get("GROQ_API_KEY") and ChatGroq:
+    # Upgraded from llama-3.1-8b-instant to llama-3.3-70b-versatile.
+    # The 8b model was too small for reliable multi-step tool-calling reasoning,
+    # causing redundant tool calls and incorrect specialty derivation.
     groq_llm = ChatGroq(
-        model="llama-3.1-8b-instant",
+        model="llama-3.3-70b-versatile",
         temperature=0,
-        max_tokens=300,
+        max_tokens=512,
         api_key=os.environ["GROQ_API_KEY"],
     )
 
 if gemini_llm and groq_llm:
-    # Primary: Gemini 2.5 Flash, Fallback: Groq (if Gemini hits 429 rate limits)
+    # Primary: Gemini 3.5 Flash-Lite (thinking off by default), Fallback: Groq llama-3.3-70b
     _llm = gemini_llm.with_fallbacks([groq_llm])
 elif gemini_llm:
     _llm = gemini_llm

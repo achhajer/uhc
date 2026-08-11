@@ -89,7 +89,13 @@ def run_turn(user_text: str, config: dict) -> str:
                                 _fmt_json(tc.get("args", {})), "    "
                             ))
                         if not getattr(msg, "tool_calls", []):
-                            final_reply = msg.content
+                            if isinstance(msg.content, list):
+                                final_reply = "".join(
+                                    b.get("text", "") if isinstance(b, dict) else str(b)
+                                    for b in msg.content
+                                )
+                            else:
+                                final_reply = str(msg.content)
 
     print()
     _print_divider("=")

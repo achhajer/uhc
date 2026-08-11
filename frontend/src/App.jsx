@@ -16,6 +16,7 @@ export default function App() {
   const [speechSupported, setSpeechSupported] = useState(true);
 
   const recognitionRef = useRef(null);
+  const transcriptRef = useRef('');
   const chatEndRef = useRef(null);
 
   // 1. On page load: generate session_id immediately
@@ -75,12 +76,21 @@ export default function App() {
     const isVerif = isVerificationExchange(text);
     setTranscript((prev) => [...prev, { role: 'user', text, isVerification: isVerif }]);
 
+    // AbortController gives us a clean 90s timeout.
+    // Without this the browser's own ~30s stall-timeout fires silently and
+    // shows "can't connect" even though the server is just thinking.
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 90_000);
+
     try {
       const response = await fetch(`${BACKEND_URL}/agent/message`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ session_id: sessionId, text }),
+        signal: controller.signal,
       });
+
+      clearTimeout(timeoutId);
 
       if (!response.ok) {
         throw new Error(`Server error (${response.status})`);
@@ -110,13 +120,22 @@ export default function App() {
       speakReply(replyText);
 
     } catch (err) {
+      clearTimeout(timeoutId);
       console.error('Error contacting backend:', err);
-      const errMsg = 'Sorry, I ran into a connection issue with the server. Please try again.';
+      let errMsg;
+      if (err.name === 'AbortError') {
+        errMsg = 'The request is taking longer than expected. The server is still processing — please wait a moment and try your message again.';
+      } else if (err.message.includes('Failed to fetch') || err.message.includes('NetworkError')) {
+        errMsg = 'Unable to reach the server. Please check that the backend is running and try again.';
+      } else {
+        errMsg = `Sorry, something went wrong (${err.message}). Please try again.`;
+      }
       setTranscript((prev) => [...prev, { role: 'assistant', text: errMsg, isVerification: false }]);
       speakReply(errMsg);
     } finally {
       setIsProcessing(false);
     }
+
   };
 
   // Start / Stop Microphone Recording
@@ -146,13 +165,15 @@ export default function App() {
     recognition.onstart = () => {
       setIsListening(true);
       setLiveTranscript('');
+      transcriptRef.current = '';
     };
 
     recognition.onresult = (event) => {
       let currentText = '';
-      for (let i = event.resultIndex; i < event.results.length; i++) {
+      for (let i = 0; i < event.results.length; i++) {
         currentText += event.results[i][0].transcript;
       }
+      transcriptRef.current = currentText;
       setLiveTranscript(currentText);
     };
 
@@ -163,8 +184,10 @@ export default function App() {
 
     recognition.onend = () => {
       setIsListening(false);
-      if (liveTranscript.trim()) {
-        sendUtterance(liveTranscript.trim());
+      const spokenText = transcriptRef.current.trim();
+      if (spokenText) {
+        sendUtterance(spokenText);
+        transcriptRef.current = '';
       }
     };
 
