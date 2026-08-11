@@ -82,10 +82,9 @@ def _get_cached_coverage_rule(plan_id: int, procedure_code: str) -> dict:
         .select("*, procedures(description, category, requires_preauth), plans(default_coinsurance_pct, specialist_copay)")
         .eq("plan_id", real_plan_id)
         .eq("procedure_code", procedure_code)
-        .single()
         .execute()
     )
-    return res.data or {}
+    return res.data[0] if res.data else {}
 
 
 _session_pk_map: dict[str, int] = {}
@@ -270,12 +269,11 @@ def get_member_profile(member_id: int) -> dict:
         _supabase.table("members")
         .select("*, plans(*)")
         .eq("member_id", member_id)
-        .single()
         .execute()
     )
-    m = res.data
-    if not m:
+    if not res.data:
         raise ValueError(f"Member {member_id} not found.")
+    m = res.data[0]
 
     plan = m["plans"]
     deductible_total = float(plan["deductible_total"])
@@ -312,17 +310,14 @@ def match_specialist(symptom_description: str) -> dict:
 
     Algorithm:
       1. Check _EMERGENCY_PHRASES first (hardcoded, case-insensitive).
-         If any phrase is a substring of the description, set
-         is_emergency_flag = True and use that phrase to look up specialty
-         in the DB (if found), or default to 'Emergency Medicine'.
-      2. Then scan all DB keywords (fetched once) for substring matches
-         against the description.  First match wins.
-      3. If nothing matches, return specialty = 'General Practice' and
-         is_emergency_flag = False.
+      2. Check exact DB keywords (substring match).
+      3. Check token set matching (all words of a multi-word DB keyword present in text).
+      4. Check anatomical/symptom word fallback mapping (e.g. knee, shoulder, back -> Orthopedics).
+      5. Default to 'General Practice' if no match found.
 
     Returns:
         {
-          specialty,          # e.g. "Cardiology"
+          specialty,          # e.g. "Orthopedics"
           matched_keyword,    # what triggered the match (or None)
           is_emergency_flag,  # bool
           disclaimer          # standard advisory text
@@ -340,6 +335,7 @@ def match_specialist(symptom_description: str) -> dict:
     matched_keyword:   str | None = None
     db_emergency_flag: bool        = False
 
+    # Pass 1: Exact substring match
     for row in keywords:
         if row["keyword"] in desc_lower:
             matched_specialty = row["specialty"]
@@ -347,11 +343,39 @@ def match_specialist(symptom_description: str) -> dict:
             db_emergency_flag = row["is_emergency"]
             break
 
+    # Pass 2: All words of a multi-word DB keyword present anywhere in description
+    if not matched_specialty:
+        for row in keywords:
+            kw_words = [w for w in re.split(r'\W+', row["keyword"].lower()) if w]
+            if len(kw_words) > 1 and all(re.search(r'\b' + re.escape(w) + r'\b', desc_lower) for w in kw_words):
+                matched_specialty = row["specialty"]
+                matched_keyword   = row["keyword"]
+                db_emergency_flag = row["is_emergency"]
+                break
+
+    # Pass 3: Anatomical / symptom fallback mapping
+    if not matched_specialty:
+        anatomical_map = {
+            "Orthopedics": ["knee", "joint", "elbow", "shoulder", "hip", "ankle", "back", "bone", "spine"],
+            "Cardiology": ["heart", "chest", "pulse", "palpitation"],
+            "Dermatology": ["skin", "rash", "acne", "mole", "itching"],
+            "Neurology": ["brain", "headache", "migraine", "nerve", "numbness"],
+            "Ophthalmology": ["eye", "vision", "seeing"],
+        }
+        for spec, body_words in anatomical_map.items():
+            for bw in body_words:
+                if re.search(r'\b' + re.escape(bw) + r'\b', desc_lower):
+                    matched_specialty = spec
+                    matched_keyword   = bw
+                    break
+            if matched_specialty:
+                break
+
     is_emergency_flag = emergency_triggered or db_emergency_flag
 
     # Determine final specialty
     if is_emergency_flag and matched_specialty is None:
-        # Emergency phrase hit but no DB keyword match — send to Cardiology/ED
+        # Emergency phrase hit but no DB keyword match — send to Emergency Medicine
         specialty = "Emergency Medicine"
     elif matched_specialty:
         specialty = matched_specialty

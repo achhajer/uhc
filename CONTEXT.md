@@ -7,7 +7,7 @@ checks plan coverage, calculates copay vs. insurer-paid amount, finds
 in-network Optum providers, and books an appointment — all via tool
 calls against a Postgres (Supabase) database, never invented numbers.
 STACK: React+Vite frontend using the browser's Web Speech API for
-STT/TTS, FastAPI backend, LangGraph agent, Groq LLM (Llama 3.3 70B),
+STT/TTS, FastAPI backend, LangGraph agent, gemini flash 3.5 lite,
 Supabase Postgres. Everything free-tier.
 NON-NEGOTIABLE RULE: the LLM must never state a dollar figure, coverage
 decision, or provider name unless it just got it from a tool call in

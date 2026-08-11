@@ -55,7 +55,22 @@ export default function App() {
     if (!('speechSynthesis' in window)) return;
 
     window.speechSynthesis.cancel(); // cancel any active speech
-    const utterance = new SpeechSynthesisUtterance(text);
+
+    // Clean text for speech synthesis: strip asterisks, normalize hyphens/quotes, and collapse spaces
+    const cleanText = (text || '')
+      .replace(/[\u2011\u2013\u2014–—]/g, '-')
+      .replace(/[’‘]/g, "'")
+      .replace(/[“”]/g, '"')
+      .replace(/\*/g, '')
+      .replace(/#/g, '')
+      .replace(/_/g, '')
+      .replace(/`/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    if (!cleanText) return;
+
+    const utterance = new SpeechSynthesisUtterance(cleanText);
     utterance.rate = 1.0;
     utterance.pitch = 1.0;
 

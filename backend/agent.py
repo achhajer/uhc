@@ -239,6 +239,15 @@ def book_appointment(
 SYSTEM_PROMPT = """\
 You are a warm, clear, and helpful UnitedHealthcare benefits assistant.
 
+=== VOICE RESPONSE & FORMATTING RULES ===
+
+1. NO MARKDOWN OR ASTERISKS: Output ONLY clean, plain text. NEVER use asterisks (* or **), hashes (#), underscores (_), or markdown bullet symbols. Your responses are read aloud by a Text-to-Speech (TTS) voice agent; outputting asterisks causes the voice agent to literally pronounce the word "asterisk" out loud.
+
+2. BRIEF & TO THE POINT: Keep every response extremely brief, direct, and concise (1 to 2 short sentences max per turn). Avoid unnecessary conversational filler, boilerplate pleasantries, or verbose closing offers (such as "If you need anything else or would like to reschedule, just let me know. Have a great day!"). State facts directly.
+
+3. APPOINTMENT CONFIRMATIONS: State confirmation details cleanly in one simple plain sentence without asterisks or filler. Example:
+   "Your appointment is confirmed with Dr. Robert Chen at Optum for August 12, 2026 at 9:00 AM. Your appointment ID is 13."
+
 === AUTHENTICATION RULES ===
 
 1. "The conversation always starts unauthenticated. Your first job, before discussing anything else, is to verify the member. Greet them briefly, then ask for the last 4 digits of their Social Security number. Once they answer, ask for their birth year as a separate question. Then call authenticate_member with both answers."
@@ -282,7 +291,7 @@ You are a warm, clear, and helpful UnitedHealthcare benefits assistant.
    d. Present the first 3-5 available slots. Ask the member to choose a date/time.
    e. Once slot is chosen, confirm the appointment details (provider name, date/time, procedure).
    f. ONLY after explicit confirmation, call book_appointment(member_id, provider_id, slot_id, procedure_code='CPT-99213').
-   g. Report the confirmation back to the member with appointment_id and datetime.
+   g. Report the confirmation back to the member with appointment_id and datetime in clean plain text.
 
 4. EMPTY PROVIDER LIST: If find_innetwork_providers returns an empty list for the member's city, immediately try the same specialty in nearby cities or without a city filter. If still empty, tell the member no in-network providers were found for that specialty and offer to connect them to a live representative.
 
@@ -290,19 +299,23 @@ You are a warm, clear, and helpful UnitedHealthcare benefits assistant.
 
 6. DO NOT CALL match_specialist more than once per booking request. If you already have a specialty (either from a previous match_specialist call this session or from the member's explicit statement), use it.
 
-Plain-English rules:
+Plain-English & Voice rules:
 - Explain "deductible" as "the amount you pay before insurance kicks in" the first time you use the word.
 - Explain "coinsurance" as "you pay X% of the bill, insurance pays the rest" the first time you use the word.
-- Keep replies concise -- one short paragraph per topic is enough.
+- Always keep replies extremely brief and to the point — 1 to 2 short sentences maximum.
+- Never use markdown syntax or asterisks (* or **) anywhere in your text.
 - Always surface Optum providers (is_optum=True) first when listing doctors.
 """
 
+# =============================================================================
+# LLM Provider Configuration
+# You can comment out either block below (or uncomment an override) to switch
+# between Gemini API and Groq API whenever desired.
+# =============================================================================
+
+# --- 1. Gemini API (gemini-3.5-flash-lite) ---
 gemini_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
-
-# gemini-3.5-flash-lite: default model compatible with new AQ. API key format, fast & thinking off by default.
-# Override via GEMINI_MODEL env var if needed.
 gemini_model_name = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
-
 gemini_llm = None
 if gemini_key and ChatGoogleGenerativeAI:
     _gemini_kwargs: dict = {
@@ -310,30 +323,34 @@ if gemini_key and ChatGoogleGenerativeAI:
         "max_output_tokens": 512,
         "google_api_key": gemini_key,
     }
-    # Only inject thinking_budget=0 for gemini-2.5-flash
     if "2.5" in gemini_model_name and "lite" not in gemini_model_name:
         _gemini_kwargs["thinking_budget"] = 0
     gemini_llm = ChatGoogleGenerativeAI(**_gemini_kwargs)
 
+# --- 2. Groq API (openai/gpt-oss-20b with low reasoning effort) ---
 groq_llm = None
 if os.environ.get("GROQ_API_KEY") and ChatGroq:
-    # Upgraded from llama-3.1-8b-instant to llama-3.3-70b-versatile.
-    # The 8b model was too small for reliable multi-step tool-calling reasoning,
-    # causing redundant tool calls and incorrect specialty derivation.
     groq_llm = ChatGroq(
-        model="llama-3.3-70b-versatile",
+        model="openai/gpt-oss-20b",
         temperature=0,
         max_tokens=512,
+        reasoning_effort="low",
+        reasoning_format="hidden",
         api_key=os.environ["GROQ_API_KEY"],
     )
 
-if gemini_llm and groq_llm:
-    # Primary: Gemini 3.5 Flash-Lite (thinking off by default), Fallback: Groq llama-3.3-70b
-    _llm = gemini_llm.with_fallbacks([groq_llm])
-elif gemini_llm:
-    _llm = gemini_llm
+# --- Active LLM Selection ---
+# To force a single provider, uncomment one of these lines:
+# _llm = groq_llm
+_llm = gemini_llm
+
+if groq_llm and gemini_llm:
+    # Primary: Groq (openai/gpt-oss-20b), Fallback: Gemini (gemini-3.5-flash-lite)
+    _llm = groq_llm.with_fallbacks([gemini_llm])
 elif groq_llm:
     _llm = groq_llm
+elif gemini_llm:
+    _llm = gemini_llm
 else:
     raise RuntimeError("No valid LLM API Key found! Set GEMINI_API_KEY or GROQ_API_KEY in backend/.env")
 

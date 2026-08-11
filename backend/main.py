@@ -162,10 +162,11 @@ def _append_to_transcript(db_pk: int, user_text: str, reply_text: str,
         _supabase.table("conversation_sessions")
         .select("transcript_json")
         .eq("session_id", db_pk)
-        .single()
         .execute()
     )
-    current: list = res.data.get("transcript_json") or []
+    if not res.data:
+        return
+    current: list = res.data[0].get("transcript_json") or []
 
     current.append({"role": "user",      "content": user_text,   "ts": ts})
     if tool_calls_summary:
@@ -289,6 +290,24 @@ def _run_agent_turn(text: str, session_id: str) -> tuple[str, list[dict]]:
                 detail=f"Agent tool error: {err_str[:300]}",
             )
         raise
+
+    # Clean any stray markdown formatting, asterisks, and non-standard unicode punctuation for TTS compatibility
+    import re
+    if reply_text:
+        reply_text = (
+            reply_text.replace("\u2011", "-")
+            .replace("–", "-")
+            .replace("—", "-")
+            .replace("’", "'")
+            .replace("‘", "'")
+            .replace("“", '"')
+            .replace("”", '"')
+            .replace("*", "")
+            .replace("`", "")
+            .replace("_", "")
+        )
+        reply_text = re.sub(r"^#+\s*", "", reply_text, flags=re.MULTILINE)
+        reply_text = re.sub(r" +", " ", reply_text).strip()
 
     return reply_text, tool_results
 

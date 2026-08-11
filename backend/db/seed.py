@@ -124,8 +124,8 @@ members_data = [
         "deductible_met": 750.00,   # fully met
         "oop_met": 1200.00,
         "preferred_city": "Phoenix",
-        "last4_ssn": f"{random.randint(0, 9999):04d}",
-        "birth_year": random.randint(1950, 2005),
+        "last4_ssn": "4002",
+        "birth_year": 1959,
     },
     {
         "name": "Brian Nguyen",
@@ -134,8 +134,8 @@ members_data = [
         "deductible_met": 800.00,   # partially met
         "oop_met": 800.00,
         "preferred_city": "Scottsdale",
-        "last4_ssn": f"{random.randint(0, 9999):04d}",
-        "birth_year": random.randint(1950, 2005),
+        "last4_ssn": "1234",
+        "birth_year": 1980,
     },
     {
         "name": "Carmen Lopez",
@@ -144,8 +144,8 @@ members_data = [
         "deductible_met": 0.00,     # not yet met
         "oop_met": 0.00,
         "preferred_city": "Phoenix",
-        "last4_ssn": f"{random.randint(0, 9999):04d}",
-        "birth_year": random.randint(1950, 2005),
+        "last4_ssn": "5678",
+        "birth_year": 1975,
     },
     {
         "name": "David Kim",
@@ -154,8 +154,8 @@ members_data = [
         "deductible_met": 2000.00,  # fully met
         "oop_met": 3100.00,
         "preferred_city": "Tempe",
-        "last4_ssn": f"{random.randint(0, 9999):04d}",
-        "birth_year": random.randint(1950, 2005),
+        "last4_ssn": "9012",
+        "birth_year": 1965,
     },
     {
         "name": "Evelyn Okafor",
@@ -164,8 +164,8 @@ members_data = [
         "deductible_met": 200.00,
         "oop_met": 200.00,
         "preferred_city": "Scottsdale",
-        "last4_ssn": f"{random.randint(0, 9999):04d}",
-        "birth_year": random.randint(1950, 2005),
+        "last4_ssn": "3456",
+        "birth_year": 1990,
     },
 ]
 
@@ -205,6 +205,23 @@ summarize("symptom_specialty_map", inserted_ssm)
 # 4. providers  (15+ providers, 3 specialties, 3 cities)
 # ---------------------------------------------------------------------------
 providers_data = [
+    # --- General Practice — Phoenix & Scottsdale ---
+    {
+        "name": "Dr. Robert Vance",
+        "specialty": "General Practice",
+        "city": "Phoenix",
+        "address": "1200 N 7th St, Phoenix, AZ 85006",
+        "is_optum": True,
+        "in_network": True,
+    },
+    {
+        "name": "Dr. Maria Santos",
+        "specialty": "General Practice",
+        "city": "Scottsdale",
+        "address": "7301 E 2nd St Ste 200, Scottsdale, AZ 85251",
+        "is_optum": False,
+        "in_network": True,
+    },
     # --- Orthopedics — Phoenix ---
     {
         "name": "Dr. Sarah Mitchell",

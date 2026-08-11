@@ -28,7 +28,8 @@ def test_full_turn_flow():
         # Execute background tasks manually in test script
         for task in bg.tasks:
             task.func(*task.args, **task.kwargs)
-        print(f"Assistant >> {resp.reply_text[:120]}...")
+        safe_text = resp.reply_text[:120].encode('ascii', 'ignore').decode()
+        print(f"Assistant >> {safe_text}...")
         if resp.structured_data:
             print(f"Card Rendered >> type: {resp.structured_data.get('type')}")
 
