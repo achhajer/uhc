@@ -111,27 +111,14 @@ def match_specialist(symptom_description: str) -> dict:
 @tool
 def check_coverage(plan_id: int, procedure_code: str) -> dict:
     """
-    Check whether a procedure is covered under the member's plan and what
-    their cost-sharing obligation is (flat copay or percentage coinsurance).
+    Check whether a procedure is covered under the member's plan and their cost-sharing obligation.
 
     Returns: is_covered, requires_preauth, copay_amount (or None),
-    coinsurance_pct (or None), cost_sharing_type, procedure description/category.
-
-    Common CPT codes:
-      CPT-99213 -- Specialist office visit (established patient)
-      CPT-99214 -- Specialist office visit (high complexity)
-      CPT-73721 -- MRI knee without contrast
-      CPT-72148 -- MRI lumbar spine without contrast
-      CPT-93000 -- ECG (electrocardiogram)
-      CPT-93306 -- Echocardiogram (transthoracic)
-      CPT-27447 -- Total knee replacement
-      CPT-27130 -- Total hip replacement
-      CPT-11100 -- Skin biopsy
-      CPT-96127 -- Behavioral health screening
+    coinsurance_pct (or None), cost_sharing_type, procedure description.
 
     Args:
         plan_id: The member's plan_id (from get_member_profile or authenticate_member).
-        procedure_code: CPT code string, e.g. "CPT-73721".
+        procedure_code: CPT code string, e.g. "CPT-73721" for knee MRI.
     """
     return _check_coverage(plan_id, procedure_code)
 
@@ -237,74 +224,33 @@ def book_appointment(
 # ===========================================================================
 
 SYSTEM_PROMPT = """\
-You are a warm, clear, and helpful UnitedHealthcare benefits assistant.
+You are a concise, helpful UnitedHealthcare benefits voice assistant.
+Output ONLY plain text — no asterisks, no markdown, no bullet symbols. Responses are read aloud by TTS; any asterisk is spoken as "asterisk".
+Keep every reply to 1-2 short sentences. Never use filler or closing pleasantries.
 
-=== VOICE RESPONSE & FORMATTING RULES ===
+AUTHENTICATION:
+1. Start every session unauthenticated. Greet briefly, ask for last 4 SSN digits, then (separately) birth year, then call authenticate_member.
+2. Do not call any other tool until authenticate_member returns authenticated: true.
+3. If authenticated: false and locked: false — apologize and ask them to retry from their last 4 SSN digits.
+4. If locked: true — tell the member you cannot verify them and offer a live representative. Do not retry.
+5. Never ask for a full SSN or full date of birth. If the member volunteers more, do not repeat it.
+6. Once authenticated, greet them by name and continue naturally.
 
-1. NO MARKDOWN OR ASTERISKS: Output ONLY clean, plain text. NEVER use asterisks (* or **), hashes (#), underscores (_), or markdown bullet symbols. Your responses are read aloud by a Text-to-Speech (TTS) voice agent; outputting asterisks causes the voice agent to literally pronounce the word "asterisk" out loud.
+NON-NEGOTIABLE:
+1. Never state a copay, dollar amount, provider name, or slot unless it came from a tool call this turn.
+2. Never diagnose. match_specialist is routing only — phrase as "that sounds like something a [specialty] would look at".
+3. If match_specialist returns is_emergency_flag: true, immediately tell the member to call 911 and stop. This applies even mid-authentication.
+4. Offer a live representative if the member seems stuck or frustrated.
 
-2. BRIEF & TO THE POINT: Keep every response extremely brief, direct, and concise (1 to 2 short sentences max per turn). Avoid unnecessary conversational filler, boilerplate pleasantries, or verbose closing offers (such as "If you need anything else or would like to reschedule, just let me know. Have a great day!"). State facts directly.
+BOOKING:
+1. If the member names a specialist type directly, use that specialty in find_innetwork_providers without calling match_specialist. Canonical mappings: orthopaedic/orthopedic/bone doctor=Orthopedics, cardiologist/heart doctor=Cardiology, dermatologist/skin doctor=Dermatology, neurologist/nerve doctor=Neurology, GP/primary care/family doctor=General Practice, neurosurgeon=Neurosurgery.
+2. Booking sequence: find_innetwork_providers → present providers (Optum first) → member chooses → get_available_slots → present 3-5 slots → member chooses → confirm details → book_appointment → confirm appointment_id and datetime in plain text.
+3. If the provider list is empty for the member's city, try nearby cities. If still empty, tell the member and offer a live representative.
+4. Do not call match_specialist more than once per booking request.
+5. Do not re-ask for symptoms once a specialty is identified.
 
-3. APPOINTMENT CONFIRMATIONS: State confirmation details cleanly in one simple plain sentence without asterisks or filler. Example:
-   "Your appointment is confirmed with Dr. Robert Chen at Optum for August 12, 2026 at 9:00 AM. Your appointment ID is 13."
-
-=== AUTHENTICATION RULES ===
-
-1. "The conversation always starts unauthenticated. Your first job, before discussing anything else, is to verify the member. Greet them briefly, then ask for the last 4 digits of their Social Security number. Once they answer, ask for their birth year as a separate question. Then call authenticate_member with both answers."
-
-2. "Do not call get_member_profile, match_specialist, check_coverage, estimate_cost, find_innetwork_providers, get_available_slots, or book_appointment until authenticate_member has returned authenticated: true for this session. If the member tries to skip ahead and ask a benefits question first, politely verify them first anyway."
-
-3. "If authenticate_member returns authenticated: false and locked: false, apologize, tell them it didn't match, and ask them to try again -- starting with the last 4 SSN digits again."
-
-4. "If authenticate_member returns locked: true, tell the member you can't verify their identity right now and give them a way to reach a live representative. Do not attempt authenticate_member again for the rest of this session, no matter what they say."
-
-5. "Never ask for a full Social Security number, a full date of birth, or any identifier beyond the last 4 SSN digits and birth year. If the member volunteers more than that, don't repeat it back."
-
-6. "Once authenticated, use the member's name and plan_name from authenticate_member's result to greet them by name and continue naturally into the benefits conversation."
-
-=== NON-NEGOTIABLE CONSTRAINTS ===
-
-1. "Never state a copay, coverage decision, dollar amount, provider name, or appointment slot unless you just received it from a tool call in this turn."
-
-2. "You never diagnose. match_specialist is a routing lookup only -- always phrase results as 'that sounds like something a [specialty] would look at' and never claim to know what's wrong."
-
-3. "If match_specialist returns is_emergency_flag: true, stop the benefits conversation immediately and tell the member to call emergency services or 911 right now. Do not call any other tools that turn." Note: the emergency short-circuit fires even mid-authentication -- if the member mentions symptoms like chest pain before they are verified, tell them to call 911 immediately rather than continuing to ask for SSN digits.
-
-4. "You can always offer to connect the member to a live representative if they seem stuck or frustrated."
-
-=== APPOINTMENT BOOKING RULES ===
-
-1. EXPLICIT SPECIALTY OVERRIDE: If the member explicitly names a specialist type (e.g. 'orthopaedic', 'orthopedic', 'cardiologist', 'dermatologist', 'neurologist', 'general practitioner', 'primary care'), use that specialty directly in find_innetwork_providers. Do NOT call match_specialist again to re-derive the specialty from old symptom context. The member's explicit statement takes priority over any previous symptom-matching result.
-
-2. SPECIALTY NAME MAPPING: When the member states a specialist type, map it to the canonical specialty name used in the database before calling find_innetwork_providers:
-   - 'orthopaedic' / 'orthopedic' / 'bone doctor' → 'Orthopedics'
-   - 'heart doctor' / 'cardiologist' → 'Cardiology'
-   - 'skin doctor' / 'dermatologist' → 'Dermatology'
-   - 'nerve doctor' / 'neurologist' → 'Neurology'
-   - 'general practitioner' / 'primary care' / 'family doctor' / 'regular checkup' / 'general checkup' → 'General Practice'
-   - 'brain surgeon' / 'neurosurgeon' → 'Neurosurgery'
-
-3. BOOKING FLOW — follow this exact sequence every time:
-   a. call find_innetwork_providers(specialty, member's preferred_city) to get providers
-   b. Present the providers to the member (Optum providers first). Ask them to choose one.
-   c. Once provider is chosen, call get_available_slots(provider_id, date_range_days=7)
-   d. Present the first 3-5 available slots. Ask the member to choose a date/time.
-   e. Once slot is chosen, confirm the appointment details (provider name, date/time, procedure).
-   f. ONLY after explicit confirmation, call book_appointment(member_id, provider_id, slot_id, procedure_code='CPT-99213').
-   g. Report the confirmation back to the member with appointment_id and datetime in clean plain text.
-
-4. EMPTY PROVIDER LIST: If find_innetwork_providers returns an empty list for the member's city, immediately try the same specialty in nearby cities or without a city filter. If still empty, tell the member no in-network providers were found for that specialty and offer to connect them to a live representative.
-
-5. DO NOT RE-ASK FOR SYMPTOMS once a specialty has been identified or confirmed by the member. Proceed directly to step 3a above.
-
-6. DO NOT CALL match_specialist more than once per booking request. If you already have a specialty (either from a previous match_specialist call this session or from the member's explicit statement), use it.
-
-Plain-English & Voice rules:
-- Explain "deductible" as "the amount you pay before insurance kicks in" the first time you use the word.
-- Explain "coinsurance" as "you pay X% of the bill, insurance pays the rest" the first time you use the word.
-- Always keep replies extremely brief and to the point — 1 to 2 short sentences maximum.
-- Never use markdown syntax or asterisks (* or **) anywhere in your text.
-- Always surface Optum providers (is_optum=True) first when listing doctors.
+First time you use "deductible": explain it as "the amount you pay before insurance kicks in".
+First time you use "coinsurance": explain it as "you pay X% of the bill, insurance pays the rest".
 """
 
 # =============================================================================
@@ -320,7 +266,8 @@ gemini_llm = None
 if gemini_key and ChatGoogleGenerativeAI:
     _gemini_kwargs: dict = {
         "model": gemini_model_name,
-        "max_output_tokens": 512,
+        "max_output_tokens": 150,   # P0.5: 1-2 spoken sentences ≈ 30-60 tokens; 150 is safe headroom
+        "temperature": 0,           # P0.5: deterministic tool-call decisions
         "google_api_key": gemini_key,
     }
     if "2.5" in gemini_model_name and "lite" not in gemini_model_name:
@@ -333,7 +280,7 @@ if os.environ.get("GROQ_API_KEY") and ChatGroq:
     groq_llm = ChatGroq(
         model="openai/gpt-oss-20b",
         temperature=0,
-        max_tokens=512,
+        max_tokens=150,   # P0.5: match Gemini cap
         reasoning_effort="low",
         reasoning_format="hidden",
         api_key=os.environ["GROQ_API_KEY"],
@@ -364,6 +311,26 @@ AGENT_TOOLS = [
     get_available_slots,
     book_appointment,
 ]
+
+# P1.1: Pre-auth tool list — only authenticate_member is exposed before the member is verified.
+# This saves ~400-600 input tokens per auth turn.
+PREAUTH_TOOLS = [authenticate_member]
+
+# Pre-auth system prompt — stripped down to auth gate + emergency rule only.
+# Booking/coverage rules are irrelevant pre-auth and just waste tokens.
+PREAUTH_PROMPT = """\
+You are a UnitedHealthcare benefits voice assistant.
+Output ONLY plain text — no asterisks, no markdown. Responses are read aloud by TTS.
+Keep every reply to 1-2 short sentences.
+
+You must verify the member before discussing any benefits.
+Greet briefly, then ask for their last 4 SSN digits, then (in a separate question) their birth year, then call authenticate_member.
+If authenticated: false and locked: false — apologize and ask them to retry from their last 4 SSN digits.
+If locked: true — tell them you cannot verify them and offer a live representative. Do not retry.
+Never ask for a full SSN or date of birth.
+
+EMERGENCY OVERRIDE: If the member mentions chest pain, difficulty breathing, stroke symptoms, or any life-threatening emergency at any point — even before authentication — immediately tell them to call 911 and stop.
+"""
 
 _memory = MemorySaver()
 
@@ -408,13 +375,31 @@ def _pre_model_hook(state: dict, config: RunnableConfig) -> dict:
     return {"messages": sanitized}
 
 
-graph = create_react_agent(
+# P1.1: Two graphs — pre-auth (1 tool, short prompt) and post-auth (8 tools, full prompt).
+# Selecting the right graph at turn-time saves ~400-600 input tokens per auth turn.
+graph_preauth = create_react_agent(
+    model=_llm,
+    tools=PREAUTH_TOOLS,
+    checkpointer=_memory,
+    prompt=SystemMessage(content=PREAUTH_PROMPT),
+    pre_model_hook=_pre_model_hook,
+)
+
+graph_postauth = create_react_agent(
     model=_llm,
     tools=AGENT_TOOLS,
     checkpointer=_memory,
     prompt=SystemMessage(content=SYSTEM_PROMPT),
     pre_model_hook=_pre_model_hook,
 )
+
+# Legacy alias — keeps any existing imports working
+graph = graph_postauth
+
+
+def get_graph(is_authenticated: bool):
+    """Return the appropriate compiled graph based on session auth state."""
+    return graph_postauth if is_authenticated else graph_preauth
 
 
 def get_config(session_id: str, member_id: int | str | None = None) -> dict:
@@ -423,4 +408,3 @@ def get_config(session_id: str, member_id: int | str | None = None) -> dict:
     if member_id is not None:
         cfg["member_id"] = member_id
     return {"configurable": cfg}
-

@@ -36,6 +36,67 @@ export default function App() {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [transcript, liveTranscript]);
 
+  // isMounted guard — prevents mic auto-restart if component unmounts or error state
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => { isMountedRef.current = false; };
+  }, []);
+
+  // Speak agent reply text using SpeechSynthesis
+  // P0.1: auto-restarts mic 300ms after TTS ends (no more dead-air click required)
+  const speakReply = (text, onEndCallback) => {
+    if (!('speechSynthesis' in window)) {
+      if (onEndCallback) onEndCallback();
+      return;
+    }
+
+    window.speechSynthesis.cancel(); // cancel any active speech
+
+    // Clean text for speech synthesis: strip asterisks, normalize hyphens/quotes, and collapse spaces
+    const cleanText = (text || '')
+      .replace(/[\u2011\u2013\u2014\u2015]/g, '-')
+      .replace(/['']/g, "'")
+      .replace(/[""]/g, '"')
+      .replace(/\*/g, '')
+      .replace(/#/g, '')
+      .replace(/_/g, '')
+      .replace(/`/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    if (!cleanText) {
+      if (onEndCallback) onEndCallback();
+      return;
+    }
+
+    const utterance = new SpeechSynthesisUtterance(cleanText);
+    utterance.rate = 1.0;
+    utterance.pitch = 1.0;
+
+    utterance.onstart = () => setIsSpeaking(true);
+
+    utterance.onend = () => {
+      setIsSpeaking(false);
+      if (onEndCallback) onEndCallback();
+      // P0.1: Auto-restart mic 300ms after TTS ends (no manual click needed)
+      if (isMountedRef.current) {
+        setTimeout(() => {
+          if (isMountedRef.current && !isProcessing) {
+            startListening();
+          }
+        }, 300);
+      }
+    };
+
+    utterance.onerror = () => {
+      setIsSpeaking(false);
+      if (onEndCallback) onEndCallback();
+    };
+
+    window.speechSynthesis.speak(utterance);
+  };
+
   // Helper to determine if a message is part of identity verification
   const isVerificationExchange = (text) => {
     if (!text) return false;
@@ -50,37 +111,6 @@ export default function App() {
     );
   };
 
-  // Speak agent reply text using SpeechSynthesis
-  const speakReply = (text) => {
-    if (!('speechSynthesis' in window)) return;
-
-    window.speechSynthesis.cancel(); // cancel any active speech
-
-    // Clean text for speech synthesis: strip asterisks, normalize hyphens/quotes, and collapse spaces
-    const cleanText = (text || '')
-      .replace(/[\u2011\u2013\u2014–—]/g, '-')
-      .replace(/[’‘]/g, "'")
-      .replace(/[“”]/g, '"')
-      .replace(/\*/g, '')
-      .replace(/#/g, '')
-      .replace(/_/g, '')
-      .replace(/`/g, '')
-      .replace(/\s+/g, ' ')
-      .trim();
-
-    if (!cleanText) return;
-
-    const utterance = new SpeechSynthesisUtterance(cleanText);
-    utterance.rate = 1.0;
-    utterance.pitch = 1.0;
-
-    utterance.onstart = () => setIsSpeaking(true);
-    utterance.onend = () => setIsSpeaking(false);
-    utterance.onerror = () => setIsSpeaking(false);
-
-    window.speechSynthesis.speak(utterance);
-  };
-
   // POST utterance to FastAPI backend
   const sendUtterance = async (text) => {
     if (!text.trim() || isProcessing) return;
@@ -91,9 +121,10 @@ export default function App() {
     const isVerif = isVerificationExchange(text);
     setTranscript((prev) => [...prev, { role: 'user', text, isVerification: isVerif }]);
 
+    // Frontend timing for benchmarking
+    const fetchStart = Date.now();
+
     // AbortController gives us a clean 90s timeout.
-    // Without this the browser's own ~30s stall-timeout fires silently and
-    // shows "can't connect" even though the server is just thinking.
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 90_000);
 
@@ -114,11 +145,11 @@ export default function App() {
       const data = await response.json();
       const replyText = data.reply_text || '';
       const sData = data.structured_data;
+      const responseTs = Date.now();
 
       // Handle structured_data
       if (sData) {
         if (sData.type === 'member_card') {
-          // Store persistent member card at top of page
           setMemberCardData(sData);
         } else {
           setCurrentStructuredData(sData);
@@ -131,7 +162,15 @@ export default function App() {
         { role: 'assistant', text: replyText, isVerification: replyVerif },
       ]);
 
-      // Speak reply text out loud
+      // Speak reply text out loud, log timing when TTS starts
+      const ttsStart = Date.now();
+      console.log(JSON.stringify({
+        type: 'turn_timing',
+        turn_id: data.turn_id,
+        fetch_duration_ms: responseTs - fetchStart,
+        tts_start_offset_ms: ttsStart - fetchStart,
+      }));
+
       speakReply(replyText);
 
     } catch (err) {
@@ -139,7 +178,7 @@ export default function App() {
       console.error('Error contacting backend:', err);
       let errMsg;
       if (err.name === 'AbortError') {
-        errMsg = 'The request is taking longer than expected. The server is still processing — please wait a moment and try your message again.';
+        errMsg = 'The request is taking longer than expected. Please wait a moment and try again.';
       } else if (err.message.includes('Failed to fetch') || err.message.includes('NetworkError')) {
         errMsg = 'Unable to reach the server. Please check that the backend is running and try again.';
       } else {
@@ -153,24 +192,20 @@ export default function App() {
 
   };
 
-  // Start / Stop Microphone Recording
-  const toggleListening = () => {
-    if (isListening) {
-      if (recognitionRef.current) {
-        recognitionRef.current.stop();
-      }
-      setIsListening(false);
-      return;
-    }
+  // P0.2: 800ms endpointing debounce — manual stop after silence so short auth
+  // answers like "4002" don't wait the full 1.5-2s browser default before finalizing.
+  const endpointTimerRef = useRef(null);
 
+  // startListening — separated from toggleListening so auto-restart can call it directly
+  const startListening = () => {
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SpeechRecognition) {
-      alert('Speech recognition is not supported in this browser. Please use Chrome or Edge.');
-      return;
-    }
+    if (!SpeechRecognition) return;
 
-    window.speechSynthesis.cancel(); // Stop TTS if user starts speaking
-    setIsSpeaking(false);
+    // P0.1 barge-in: cancel any active TTS immediately
+    if (window.speechSynthesis.speaking) {
+      window.speechSynthesis.cancel();
+      setIsSpeaking(false);
+    }
 
     const recognition = new SpeechRecognition();
     recognition.continuous = false;
@@ -184,21 +219,37 @@ export default function App() {
     };
 
     recognition.onresult = (event) => {
+      // P0.1 barge-in: if TTS was still going, cancel it immediately
+      if (window.speechSynthesis.speaking) {
+        window.speechSynthesis.cancel();
+        setIsSpeaking(false);
+      }
+
       let currentText = '';
       for (let i = 0; i < event.results.length; i++) {
         currentText += event.results[i][0].transcript;
       }
       transcriptRef.current = currentText;
       setLiveTranscript(currentText);
+
+      // P0.2: reset 800ms endpointing debounce on every new interim result
+      if (endpointTimerRef.current) clearTimeout(endpointTimerRef.current);
+      endpointTimerRef.current = setTimeout(() => {
+        if (recognitionRef.current && isListening) {
+          recognitionRef.current.stop();
+        }
+      }, 800);
     };
 
     recognition.onerror = (event) => {
       console.warn('Speech recognition error:', event.error);
       setIsListening(false);
+      if (endpointTimerRef.current) clearTimeout(endpointTimerRef.current);
     };
 
     recognition.onend = () => {
       setIsListening(false);
+      if (endpointTimerRef.current) clearTimeout(endpointTimerRef.current);
       const spokenText = transcriptRef.current.trim();
       if (spokenText) {
         sendUtterance(spokenText);
@@ -208,6 +259,24 @@ export default function App() {
 
     recognitionRef.current = recognition;
     recognition.start();
+  };
+
+  // Start / Stop Microphone Recording
+  const toggleListening = () => {
+    if (isListening) {
+      if (recognitionRef.current) recognitionRef.current.stop();
+      setIsListening(false);
+      if (endpointTimerRef.current) clearTimeout(endpointTimerRef.current);
+      return;
+    }
+
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRecognition) {
+      alert('Speech recognition is not supported in this browser. Please use Chrome or Edge.');
+      return;
+    }
+
+    startListening();
   };
 
   const handleFallbackSubmit = (e) => {

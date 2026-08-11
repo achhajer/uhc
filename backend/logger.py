@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import json
 import time
+import uuid
 import logging
 import contextvars
 from datetime import datetime, timezone
@@ -34,6 +35,12 @@ ANALYTICS_LOG_PATH = os.path.join(LOGS_DIR, "analytics.jsonl")
 # ---------------------------------------------------------------------------
 active_session_id: contextvars.ContextVar[str | None] = contextvars.ContextVar("active_session_id", default=None)
 current_turn_tools: contextvars.ContextVar[list[dict] | None] = contextvars.ContextVar("current_turn_tools", default=None)
+current_turn_id: contextvars.ContextVar[str | None] = contextvars.ContextVar("current_turn_id", default=None)
+
+
+def new_turn_id() -> str:
+    """Generate a fresh turn_id (short UUID) for cross-phase log correlation."""
+    return uuid.uuid4().hex[:12]
 
 
 # ---------------------------------------------------------------------------
@@ -90,10 +97,13 @@ def get_session_log_path(session_id: str) -> str:
 def log_analytics_event(event_type: str, data: dict[str, Any]) -> None:
     """
     Append a single structured JSON record to analytics.jsonl.
+    Automatically includes turn_id from context if available.
     """
+    turn_id = current_turn_id.get()
     record = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "event_type": event_type,
+        "turn_id": turn_id,
         **data,
     }
     try:

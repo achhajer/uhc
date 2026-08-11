@@ -52,7 +52,7 @@ from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
 from supabase import create_client, Client
 
 # Reuse the compiled graph and config helper from Phase 3/4.5b
-from agent import graph, get_config
+from agent import graph, get_graph, get_config
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -63,6 +63,8 @@ from logger import (
     ANALYTICS_LOG_PATH,
     active_session_id,
     current_turn_tools,
+    current_turn_id,
+    new_turn_id,
     write_session_turn_log,
 )
 
@@ -124,6 +126,7 @@ class MessageRequest(BaseModel):
 class MessageResponse(BaseModel):
     reply_text: str
     structured_data: dict | None = None   # member_card or tool result + type tag
+    turn_id: str | None = None            # for frontend latency correlation
 
 
 # ---------------------------------------------------------------------------
@@ -212,18 +215,28 @@ def _pick_structured_data(tool_results: list[dict]) -> dict | None:
     return None
 
 
-def _run_agent_turn(text: str, session_id: str) -> tuple[str, list[dict]]:
+def _run_agent_turn(text: str, session_id: str) -> tuple[str, list[dict], dict]:
     """
     Stream one turn through the LangGraph agent for the given session_id.
+    Returns (reply_text, tool_results, timing_ms) where timing_ms contains:
+      llm_ms: pure LLM time (first to last AI message)
+      tool_ms: cumulative tool execution time
     """
     member_id = _session_member_id.get(session_id)
     config = get_config(session_id, member_id=member_id)
+    # P1.1: Select graph based on auth state — pre-auth gets 1 tool, post-auth gets all 8
+    active_graph = get_graph(is_authenticated=member_id is not None)
     reply_text: str = ""
     tool_results: list[dict] = []
     pending_calls: dict[str, dict] = {}
 
+    # Latency checkpoints
+    t_llm_start: float | None = None
+    t_llm_end:   float | None = None
+    t_tool_total: float = 0.0
+
     try:
-        for update in graph.stream(
+        for update in active_graph.stream(
             {"messages": [HumanMessage(content=text)]},
             config=config,
             stream_mode="updates",
@@ -232,6 +245,7 @@ def _run_agent_turn(text: str, session_id: str) -> tuple[str, list[dict]]:
                 msgs = node_output.get("messages", [])
 
                 if node_name == "tools":
+                    t_tool_node_start = time.perf_counter()
                     for msg in msgs:
                         if isinstance(msg, ToolMessage):
                             try:
@@ -256,10 +270,14 @@ def _run_agent_turn(text: str, session_id: str) -> tuple[str, list[dict]]:
 
                             log.info("Tool %s returned %d chars",
                                      msg.name, len(str(result_data)))
+                    t_tool_total += (time.perf_counter() - t_tool_node_start) * 1000.0
 
                 elif node_name == "agent":
                     for msg in msgs:
                         if isinstance(msg, AIMessage):
+                            if t_llm_start is None:
+                                t_llm_start = time.perf_counter()
+                            t_llm_end = time.perf_counter()
                             for tc in getattr(msg, "tool_calls", []):
                                 pending_calls[tc["id"]] = {
                                     "tool": tc["name"],
@@ -296,12 +314,12 @@ def _run_agent_turn(text: str, session_id: str) -> tuple[str, list[dict]]:
     if reply_text:
         reply_text = (
             reply_text.replace("\u2011", "-")
-            .replace("–", "-")
-            .replace("—", "-")
-            .replace("’", "'")
-            .replace("‘", "'")
-            .replace("“", '"')
-            .replace("”", '"')
+            .replace("\u2013", "-")
+            .replace("\u2014", "-")
+            .replace("\u2018", "'")
+            .replace("\u2019", "'")
+            .replace("\u201c", '"')
+            .replace("\u201d", '"')
             .replace("*", "")
             .replace("`", "")
             .replace("_", "")
@@ -309,7 +327,9 @@ def _run_agent_turn(text: str, session_id: str) -> tuple[str, list[dict]]:
         reply_text = re.sub(r"^#+\s*", "", reply_text, flags=re.MULTILINE)
         reply_text = re.sub(r" +", " ", reply_text).strip()
 
-    return reply_text, tool_results
+    llm_ms   = round((t_llm_end - t_llm_start) * 1000.0, 2) if t_llm_start and t_llm_end else 0.0
+    timing   = {"llm_ms": llm_ms, "tool_ms": round(t_tool_total, 2)}
+    return reply_text, tool_results, timing
 
 
 # ---------------------------------------------------------------------------
@@ -395,8 +415,10 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
     if not body.text.strip():
         raise HTTPException(status_code=422, detail="text must not be empty")
 
-    t_sess_token = active_session_id.set(body.session_id)
+    t_sess_token  = active_session_id.set(body.session_id)
     t_tools_token = current_turn_tools.set([])
+    turn_id       = new_turn_id()
+    t_tid_token   = current_turn_id.set(turn_id)
 
     try:
         t_start = time.perf_counter()
@@ -408,7 +430,7 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
 
         # 2. Run the agent turn
         t0_agent = time.perf_counter()
-        reply_text, tool_results = _run_agent_turn(body.text, body.session_id)
+        reply_text, tool_results, turn_timing = _run_agent_turn(body.text, body.session_id)
         agent_turn_ms = (time.perf_counter() - t0_agent) * 1000.0
 
         # 3. Pick best structured_data for frontend card rendering
@@ -416,8 +438,12 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
 
         total_duration_ms = (time.perf_counter() - t_start) * 1000.0
 
-        log.info("Turn completed in %.2fms | db=%.1fms agent=%.1fms | tools=%d | session=%s",
-                 total_duration_ms, db_session_ms, agent_turn_ms, len(tool_results), body.session_id)
+        log.info(
+            "Turn %s completed in %.2fms | db=%.1fms llm=%.1fms tools=%.1fms | tools=%d | session=%s",
+            turn_id, total_duration_ms, db_session_ms,
+            turn_timing["llm_ms"], turn_timing["tool_ms"],
+            len(tool_results), body.session_id,
+        )
 
         tools_called_summary = [{"tool": t["tool"], "args": t["args"]} for t in tool_results]
         captured_tools = list(current_turn_tools.get() or [])
@@ -443,6 +469,8 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
                 "tool_count": len(tool_results),
                 "db_session_ms": round(db_session_ms, 2),
                 "agent_turn_ms": round(agent_turn_ms, 2),
+                "llm_ms":        turn_timing["llm_ms"],
+                "tool_ms":       turn_timing["tool_ms"],
                 "total_duration_ms": round(total_duration_ms, 2),
             },
         )
@@ -463,10 +491,12 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
         return MessageResponse(
             reply_text=reply_text or "(no reply generated)",
             structured_data=structured_data,
+            turn_id=turn_id,
         )
     finally:
         active_session_id.reset(t_sess_token)
         current_turn_tools.reset(t_tools_token)
+        current_turn_id.reset(t_tid_token)
 
 
 @app.post("/agent/stream")

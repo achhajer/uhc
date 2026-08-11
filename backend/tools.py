@@ -284,7 +284,6 @@ def get_member_profile(member_id: int) -> dict:
     return {
         "member_id":              m["member_id"],
         "name":                   m["name"],
-        "email":                  m["email"],
         "preferred_city":         m["preferred_city"],
         "plan_id":                plan["plan_id"],
         "plan_name":              plan["plan_name"],
@@ -451,10 +450,8 @@ def check_coverage(plan_id: int, procedure_code: str) -> dict:
         cost_sharing_type  = "copay"
 
     return {
-        "plan_id":           plan_id,
         "procedure_code":    procedure_code,
         "description":       proc["description"],
-        "category":          proc["category"],
         "is_covered":        rule["is_covered"],
         "requires_preauth":  proc["requires_preauth"],
         "copay_amount":      copay_amount,
@@ -640,7 +637,21 @@ def get_available_slots(provider_id: int, date_range_days: int = 7) -> list[dict
         .order("datetime")
         .execute()
     )
-    return res.data or []
+    slots = res.data or []
+    # P1.2: Add human-readable datetime_display so LLM reads it verbatim
+    for slot in slots:
+        try:
+            dt = datetime.fromisoformat(slot["datetime"].replace("Z", "+00:00"))
+            # Cross-platform: avoid %-d / %-I which are Linux-only
+            day   = str(dt.day)
+            hour  = str(dt.hour % 12 or 12)
+            ampm  = "AM" if dt.hour < 12 else "PM"
+            slot["datetime_display"] = dt.strftime(f"%a %b {day} at {hour}:%M {ampm}")
+        except Exception:
+            slot["datetime_display"] = slot["datetime"]
+        # Drop provider_id per slot — already known from request
+        slot.pop("provider_id", None)
+    return slots
 
 
 # ---------------------------------------------------------------------------
@@ -728,10 +739,6 @@ def book_appointment(
 
     return {
         "appointment_id":   appt["appointment_id"],
-        "member_id":        member_id,
-        "provider_id":      provider_id,
-        "slot_id":          slot_id,
-        "procedure_code":   procedure_code,
         "status":           appt["status"],
         "confirmation_details": {
             "datetime":       slot["datetime"],
