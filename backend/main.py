@@ -85,7 +85,11 @@ from privacy import (
     sanitize_log_payload,
 )
 from safety import EMERGENCY_REPLY, detect_emergency
-from tools import book_appointment as _book_appointment
+from tools import (
+    book_appointment as _book_appointment,
+    resolve_procedure_alias as _resolve_procedure_alias,
+)
+from procedure_resolver import describe_procedure_code
 from intent_router import IntentDecision, current_step_for_intent, route_intent
 from session_state import (
     AgentSessionState,
@@ -305,6 +309,40 @@ def _sync_state_after_turn(
     return saved
 
 
+def _resolve_requested_procedure(
+    user_text: str,
+    state: AgentSessionState,
+) -> dict[str, Any]:
+    """Resolve a new procedure, or reuse the last one for a follow-up cost turn."""
+    resolution = _resolve_procedure_alias(user_text)
+    if resolution.get("matched") or resolution.get("ambiguous"):
+        return resolution
+
+    # A short follow-up such as "what will it cost?" can refer to the
+    # procedure already selected in session state. A new generic MRI/scan
+    # phrase remains ambiguous and is never overwritten by old context.
+    normalized = (user_text or "").lower()
+    has_procedure_language = any(
+        marker in normalized
+        for marker in (
+            "mri", "scan", "ecg", "ekg", "echo", "ultrasound", "biopsy",
+            "replacement", "office visit", "consultation", "cpt-", "cpt ",
+        )
+    )
+    if state.procedure_code and not has_procedure_language:
+        previous = describe_procedure_code(state.procedure_code)
+        if previous:
+            return {
+                "matched": True,
+                "ambiguous": False,
+                "procedure_code": state.procedure_code,
+                "description": previous["description"],
+                "matched_alias": "previously selected procedure",
+                "typical_cost": previous.get("typical_cost"),
+            }
+    return resolution
+
+
 def _auth_stage_for(session_id: str) -> str:
     """Return the local auth stage used to scope privacy redaction."""
     if session_id in _session_member_id:
@@ -386,6 +424,12 @@ def _pick_structured_data(tool_results: list[dict]) -> dict | None:
     if not tool_results:
         return None
 
+    for tr in tool_results:
+        if tr.get("tool") == "resolve_procedure_alias":
+            result = tr.get("result") or {}
+            if isinstance(result, dict) and result.get("ambiguous"):
+                return {"type": "procedure_clarification", "data": result}
+
     # 1. Check if authenticate_member succeeded this turn
     for tr in tool_results:
         if tr["tool"] == "authenticate_member":
@@ -410,7 +454,11 @@ def _pick_structured_data(tool_results: list[dict]) -> dict | None:
     return None
 
 
-def _run_agent_turn(text: str, session_id: str) -> tuple[str, list[dict], dict]:
+def _run_agent_turn(
+    text: str,
+    session_id: str,
+    procedure_code: str | None = None,
+) -> tuple[str, list[dict], dict]:
     """
     Stream one turn through the LangGraph agent for the given session_id.
     Returns (reply_text, tool_results, timing_ms) where timing_ms contains:
@@ -418,7 +466,11 @@ def _run_agent_turn(text: str, session_id: str) -> tuple[str, list[dict], dict]:
       tool_ms: cumulative tool execution time
     """
     member_id = _session_member_id.get(session_id)
-    config = get_config(session_id, member_id=member_id)
+    config = get_config(
+        session_id,
+        member_id=member_id,
+        procedure_code=procedure_code,
+    )
     # P1.1: Select graph based on auth state — pre-auth gets 1 tool, post-auth gets all 8
     active_graph = get_graph(is_authenticated=member_id is not None)
     reply_text: str = ""
@@ -693,9 +745,51 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
         decision = route_intent(body.text, routing_state)
         response_intent: str | None = decision.intent
 
+        pre_turn_results: list[dict] = []
+        procedure_code: str | None = None
+        direct_clarification = False
+        if routing_state.authenticated and decision.intent in {
+            "coverage_check",
+            "cost_estimate",
+        }:
+            procedure_resolution = _resolve_requested_procedure(body.text, routing_state)
+            pre_turn_results.append({
+                "tool": "resolve_procedure_alias",
+                "args": {"user_text": body.text},
+                "result": procedure_resolution,
+            })
+            if procedure_resolution.get("matched"):
+                procedure_code = procedure_resolution.get("procedure_code")
+                log_analytics_event(
+                    event_type="procedure_resolved",
+                    data={
+                        "session_id": body.session_id,
+                        "procedure_code": procedure_code,
+                        "matched_alias": procedure_resolution.get("matched_alias"),
+                    },
+                )
+            else:
+                direct_clarification = True
+                log_analytics_event(
+                    event_type="procedure_alias_ambiguous" if procedure_resolution.get("ambiguous") else "clarification_requested",
+                    data={"session_id": body.session_id, "reason": procedure_resolution.get("reason")},
+                )
+
         # P0 transaction guard: explicit confirmation is handled without an
         # LLM interpretation and calls the existing DB tool exactly once.
-        if pending and (
+        if direct_clarification:
+            if procedure_resolution.get("ambiguous"):
+                reply_text = (
+                    "I can check that. Which part of the body is the MRI for?"
+                    if "MRI" in str(procedure_resolution.get("reason", "")).upper()
+                    else "I can check that. Which specific procedure would you like me to look up?"
+                )
+            else:
+                reply_text = "Which specific procedure would you like me to check?"
+            tool_results = pre_turn_results
+            turn_timing = {"llm_ms": 0.0, "tool_ms": 0.0}
+            agent_turn_ms = 0.0
+        elif pending and (
             body.confirmed or is_explicit_booking_confirmation(body.text)
         ):
             try:
@@ -736,9 +830,12 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
             # 2. Run the agent turn. The wrapped booking tool can only return a
             # confirmation-required result until this branch is reached.
             t0_agent = time.perf_counter()
-            reply_text, tool_results, turn_timing = _run_agent_turn(
-                body.text, body.session_id
+            reply_text, agent_tool_results, turn_timing = _run_agent_turn(
+                body.text,
+                body.session_id,
+                procedure_code=procedure_code,
             )
+            tool_results = pre_turn_results + agent_tool_results
             agent_turn_ms = (time.perf_counter() - t0_agent) * 1000.0
 
         _update_auth_stage(
@@ -893,7 +990,36 @@ def agent_stream(body: MessageRequest):
                 }
             )
             decision = route_intent(body.text, routing_state)
-            if pending and (
+            pre_turn_results: list[dict] = []
+            procedure_code: str | None = None
+            direct_clarification = False
+            if routing_state.authenticated and decision.intent in {
+                "coverage_check",
+                "cost_estimate",
+            }:
+                procedure_resolution = _resolve_requested_procedure(body.text, routing_state)
+                pre_turn_results.append({
+                    "tool": "resolve_procedure_alias",
+                    "args": {"user_text": body.text},
+                    "result": procedure_resolution,
+                })
+                if procedure_resolution.get("matched"):
+                    procedure_code = procedure_resolution.get("procedure_code")
+                else:
+                    direct_clarification = True
+
+            if direct_clarification:
+                if procedure_resolution.get("ambiguous"):
+                    reply_text = (
+                        "I can check that. Which part of the body is the MRI for?"
+                        if "MRI" in str(procedure_resolution.get("reason", "")).upper()
+                        else "I can check that. Which specific procedure would you like me to look up?"
+                    )
+                else:
+                    reply_text = "Which specific procedure would you like me to check?"
+                tool_results = pre_turn_results
+                structured_data = _pick_structured_data(tool_results)
+            elif pending and (
                 body.confirmed or is_explicit_booking_confirmation(body.text)
             ):
                 try:
@@ -930,9 +1056,12 @@ def agent_stream(body: MessageRequest):
                 # _run_agent_turn returns (reply, tools, timing); the timing
                 # value was previously omitted here and caused tuple-unpack
                 # failures for every stream request.
-                reply_text, tool_results, _turn_timing = _run_agent_turn(
-                    body.text, body.session_id
+                reply_text, agent_tool_results, _turn_timing = _run_agent_turn(
+                    body.text,
+                    body.session_id,
+                    procedure_code=procedure_code,
                 )
+                tool_results = pre_turn_results + agent_tool_results
             structured_data = _pick_structured_data(tool_results)
             _update_auth_stage(
                 body.session_id,

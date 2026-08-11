@@ -17,6 +17,10 @@ import random
 import sys
 from datetime import datetime, timedelta, timezone
 
+# Reuse the single checked-in alias catalogue used by the application resolver.
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from procedure_resolver import alias_seed_rows
+
 # ---------------------------------------------------------------------------
 # Bootstrap: load .env if present, then import supabase-py
 # ---------------------------------------------------------------------------
@@ -49,6 +53,7 @@ def clear_existing_data() -> None:
         supabase.table("appointments").delete().neq("appointment_id", 0).execute()
         supabase.table("appointment_slots").delete().neq("slot_id", 0).execute()
         supabase.table("plan_coverage_rules").delete().neq("id", 0).execute()
+        supabase.table("procedure_aliases").delete().neq("id", 0).execute()
         supabase.table("procedures").delete().neq("procedure_code", "").execute()
         supabase.table("symptom_specialty_map").delete().neq("id", 0).execute()
         supabase.table("conversation_sessions").delete().neq("session_id", 0).execute()
@@ -440,6 +445,13 @@ summarize("procedures", inserted_procedures)
 procedure_codes = [p["procedure_code"] for p in inserted_procedures]
 
 # ---------------------------------------------------------------------------
+# 5b. procedure_aliases
+# ---------------------------------------------------------------------------
+print("\nSeeding procedure_aliases …")
+inserted_aliases = insert("procedure_aliases", alias_seed_rows())
+summarize("procedure_aliases", inserted_aliases)
+
+# ---------------------------------------------------------------------------
 # 6. plan_coverage_rules  (every plan × procedure combination)
 # ---------------------------------------------------------------------------
 # Override strategy:
@@ -549,6 +561,7 @@ all_results = [
     ("symptom_specialty_map", inserted_ssm),
     ("providers",           inserted_providers),
     ("procedures",          inserted_procedures),
+    ("procedure_aliases",   inserted_aliases),
     ("plan_coverage_rules", inserted_coverage),
     ("appointment_slots",   inserted_slots),
 ]
@@ -567,4 +580,3 @@ print("=" * 64)
 for m in inserted_members:
     print(f"  member_id={m['member_id']} | name={m['name']:<15} | last4_ssn={m['last4_ssn']} | birth_year={m['birth_year']}")
 print("=" * 64 + "\n")
-

@@ -50,6 +50,7 @@ from tools import (
     authenticate_member as _authenticate_member,
     get_member_profile  as _get_member_profile,
     match_specialist    as _match_specialist,
+    resolve_procedure_alias as _resolve_procedure_alias,
     check_coverage      as _check_coverage,
     estimate_cost       as _estimate_cost,
     find_innetwork_providers as _find_innetwork_providers,
@@ -128,6 +129,16 @@ def check_coverage(plan_id: int, procedure_code: str) -> dict:
         procedure_code: CPT code string, e.g. "CPT-73721" for knee MRI.
     """
     return _check_coverage(plan_id, procedure_code)
+
+
+@tool
+def resolve_procedure_alias(user_text: str) -> dict:
+    """Map a member's ordinary service description to a CPT procedure.
+
+    If the wording is genuinely ambiguous, return options and ask one focused
+    clarification question. Never guess a body part or silently choose a code.
+    """
+    return _resolve_procedure_alias(user_text)
 
 
 @tool
@@ -286,6 +297,11 @@ BOOKING:
 4. Do not call match_specialist more than once per booking request.
 5. Do not re-ask for symptoms once a specialty is identified.
 
+PROCEDURES AND COVERAGE:
+1. Resolve ordinary procedure language before check_coverage or estimate_cost.
+2. If resolve_procedure_alias returns ambiguous: true, ask one clarification and do not call coverage or cost tools.
+3. Never guess a body part for a generic MRI or scan request.
+
 First time you use "deductible": explain it as "the amount you pay before insurance kicks in".
 First time you use "coinsurance": explain it as "you pay X% of the bill, insurance pays the rest".
 """
@@ -342,6 +358,7 @@ AGENT_TOOLS = [
     authenticate_member,
     get_member_profile,
     match_specialist,
+    resolve_procedure_alias,
     check_coverage,
     estimate_cost,
     find_innetwork_providers,
@@ -390,12 +407,18 @@ def _pre_model_hook(state: dict, config: RunnableConfig) -> dict:
     cfg = config.get("configurable") or {}
     session_id = cfg.get("thread_id")
     member_id = cfg.get("member_id")
+    procedure_code = cfg.get("procedure_code")
 
     context_parts = []
     if session_id:
         context_parts.append(f"Current session_id is '{session_id}'. Use this session_id when calling authenticate_member.")
     if member_id:
         context_parts.append(f"Authenticated member_id is {member_id}.")
+    if procedure_code:
+        context_parts.append(
+            f"Deterministically resolved procedure_code is {procedure_code}. "
+            "Use this code for coverage and cost tools unless the application asks for clarification."
+        )
 
     context_suffix = f"\n\n[SESSION CONTEXT] {' '.join(context_parts)}" if context_parts else ""
 
@@ -439,9 +462,15 @@ def get_graph(is_authenticated: bool):
     return graph_postauth if is_authenticated else graph_preauth
 
 
-def get_config(session_id: str, member_id: int | str | None = None) -> dict:
+def get_config(
+    session_id: str,
+    member_id: int | str | None = None,
+    procedure_code: str | None = None,
+) -> dict:
     """Return a LangGraph thread config dict for the given session_id."""
     cfg: dict = {"thread_id": session_id}
     if member_id is not None:
         cfg["member_id"] = member_id
+    if procedure_code:
+        cfg["procedure_code"] = procedure_code
     return {"configurable": cfg}

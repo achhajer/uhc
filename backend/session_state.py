@@ -185,6 +185,11 @@ def apply_turn_result(
             updated.specialty = result.get("specialty")
             updated.current_step = "understand_need"
 
+        if tool_name == "resolve_procedure_alias" and isinstance(result, dict):
+            if result.get("matched") and result.get("procedure_code"):
+                updated.procedure_code = result.get("procedure_code")
+            updated.current_step = "coverage"
+
         if tool_name == "find_innetwork_providers":
             updated.city = args.get("city") or updated.city
             if isinstance(result, list) and len(result) == 1:

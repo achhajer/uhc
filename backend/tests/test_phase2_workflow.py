@@ -157,7 +157,15 @@ def test_message_response_contains_intent_step_and_actions_without_llm():
 
     with (
         patched(main, "_get_or_create_db_session", lambda _sid: 1),
-        patched(main, "_run_agent_turn", lambda *_args: ("Coverage reply", [], {"llm_ms": 0.0, "tool_ms": 0.0})),
+        patched(main, "_run_agent_turn", lambda *_args, **_kwargs: ("Coverage reply", [], {"llm_ms": 0.0, "tool_ms": 0.0})),
+        patched(main, "_resolve_procedure_alias", lambda _text: {
+            "matched": True,
+            "ambiguous": False,
+            "procedure_code": "CPT-73721",
+            "description": "MRI knee without contrast",
+            "matched_alias": "knee MRI",
+            "typical_cost": 1100.0,
+        }),
         patched(main, "_persist_session_state", lambda *_args: None),
         patched(main, "synthesize_speech", lambda _text: None),
     ):

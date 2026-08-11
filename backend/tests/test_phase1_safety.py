@@ -325,7 +325,7 @@ def test_stream_endpoint_uses_three_value_agent_result():
     original_run = main._run_agent_turn
     original_persist = main._persist_session_state
     main._get_or_create_db_session = lambda _sid: 1
-    main._run_agent_turn = lambda *_args: ("streamed reply", [], {"llm_ms": 0.0, "tool_ms": 0.0})
+    main._run_agent_turn = lambda *_args, **_kwargs: ("streamed reply", [], {"llm_ms": 0.0, "tool_ms": 0.0})
     main._persist_session_state = lambda *_args: None
     try:
         response = TestClient(main.app).post(

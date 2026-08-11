@@ -28,6 +28,10 @@ from supabase import create_client, Client
 from booking_guard import BookingConfirmationRequired, booking_execution_is_authorized
 from logger import time_tool
 from safety import EMERGENCY_PHRASES, detect_emergency
+from procedure_resolver import (
+    alias_seed_rows,
+    resolve_procedure_alias as _resolve_local_procedure_alias,
+)
 
 # ---------------------------------------------------------------------------
 # Supabase client (module-level singleton)
@@ -71,6 +75,24 @@ def _get_cached_coverage_rule(plan_id: int, procedure_code: str) -> dict:
         .execute()
     )
     return res.data[0] if res.data else {}
+
+
+@functools.lru_cache(maxsize=1)
+def _get_cached_procedure_aliases() -> list[dict]:
+    """Load aliases from Supabase, falling back to the checked-in catalogue."""
+    try:
+        result = (
+            _supabase.table("procedure_aliases")
+            .select("alias_text, procedure_code")
+            .execute()
+        )
+        if result.data:
+            return result.data
+    except Exception:
+        # Migration 003 may not have been applied to an existing prototype
+        # deployment yet. The local catalogue preserves deterministic behavior.
+        pass
+    return alias_seed_rows()
 
 
 _session_pk_map: dict[str, int] = {}
@@ -231,6 +253,18 @@ def authenticate_member(
             "attempts_remaining": max(0, 3 - new_attempts),
             "locked": is_locked,
         }
+
+
+# ---------------------------------------------------------------------------
+# 0b. resolve_procedure_alias
+# ---------------------------------------------------------------------------
+@time_tool
+def resolve_procedure_alias(user_text: str) -> dict:
+    """Resolve ordinary procedure language to a CPT code without an LLM."""
+    return _resolve_local_procedure_alias(
+        user_text,
+        alias_rows=_get_cached_procedure_aliases(),
+    )
 
 
 # ---------------------------------------------------------------------------
