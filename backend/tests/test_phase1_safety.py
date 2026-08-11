@@ -31,6 +31,11 @@ from booking_guard import (
 )
 from privacy import REDACTED_VERIFICATION_INPUT, redact_sensitive_user_text, sanitize_log_payload
 from safety import detect_emergency
+from session_state import (
+    AgentSessionState,
+    reset_session_states_for_tests,
+    save_session_state,
+)
 from tools import book_appointment
 
 
@@ -54,6 +59,7 @@ def assert_raises(expected_exception, function, *args, **kwargs):
 
 def reset_state():
     reset_pending_bookings_for_tests()
+    reset_session_states_for_tests()
     main._db_session_pk.clear()
     main._session_member_id.clear()
     main._auth_stage.clear()
@@ -267,6 +273,15 @@ def test_agent_message_emergency_bypasses_session_and_agent():
 
 def test_confirmed_booking_endpoint_calls_booking_once():
     register_pending_booking("api-booking-test", 1, 2, 3, "CPT-99213")
+    save_session_state(
+        AgentSessionState(
+            session_id="api-booking-test",
+            authenticated=True,
+            member_id=1,
+            auth_stage="complete",
+            current_step="confirm",
+        )
+    )
     called = []
 
     def fake_book(member_id, provider_id, slot_id, procedure_code):
@@ -283,9 +298,11 @@ def test_confirmed_booking_endpoint_calls_booking_once():
     original_get = main._get_or_create_db_session
     original_book = main._book_appointment
     original_tts = main.synthesize_speech
+    original_persist = main._persist_session_state
     main._get_or_create_db_session = lambda _sid: 1
     main._book_appointment = fake_book
     main.synthesize_speech = lambda _text: None
+    main._persist_session_state = lambda *_args: None
     try:
         response = main.agent_message(
             main.MessageRequest(session_id="api-booking-test", text="Yes, confirm it."),
@@ -295,6 +312,7 @@ def test_confirmed_booking_endpoint_calls_booking_once():
         main._get_or_create_db_session = original_get
         main._book_appointment = original_book
         main.synthesize_speech = original_tts
+        main._persist_session_state = original_persist
 
     assert response.intent == "booking_confirmation"
     assert response.structured_data["data"]["status"] == "scheduled"
@@ -302,10 +320,13 @@ def test_confirmed_booking_endpoint_calls_booking_once():
 
 
 def test_stream_endpoint_uses_three_value_agent_result():
+    save_session_state(AgentSessionState(session_id="stream-test"))
     original_get = main._get_or_create_db_session
     original_run = main._run_agent_turn
+    original_persist = main._persist_session_state
     main._get_or_create_db_session = lambda _sid: 1
     main._run_agent_turn = lambda *_args: ("streamed reply", [], {"llm_ms": 0.0, "tool_ms": 0.0})
+    main._persist_session_state = lambda *_args: None
     try:
         response = TestClient(main.app).post(
             "/agent/stream",
@@ -314,6 +335,7 @@ def test_stream_endpoint_uses_three_value_agent_result():
     finally:
         main._get_or_create_db_session = original_get
         main._run_agent_turn = original_run
+        main._persist_session_state = original_persist
 
     assert response.status_code == 200
     assert '"content": "streamed reply"' in response.text
@@ -322,6 +344,15 @@ def test_stream_endpoint_uses_three_value_agent_result():
 
 def test_stream_confirmation_uses_deterministic_booking_gate():
     register_pending_booking("stream-booking-test", 1, 2, 3, "CPT-99213")
+    save_session_state(
+        AgentSessionState(
+            session_id="stream-booking-test",
+            authenticated=True,
+            member_id=1,
+            auth_stage="complete",
+            current_step="confirm",
+        )
+    )
     called = []
 
     def fake_book(member_id, provider_id, slot_id, procedure_code):
@@ -337,8 +368,10 @@ def test_stream_confirmation_uses_deterministic_booking_gate():
 
     original_get = main._get_or_create_db_session
     original_book = main._book_appointment
+    original_persist = main._persist_session_state
     main._get_or_create_db_session = lambda _sid: 1
     main._book_appointment = fake_book
+    main._persist_session_state = lambda *_args: None
     try:
         response = TestClient(main.app).post(
             "/agent/stream",
@@ -350,6 +383,7 @@ def test_stream_confirmation_uses_deterministic_booking_gate():
     finally:
         main._get_or_create_db_session = original_get
         main._book_appointment = original_book
+        main._persist_session_state = original_persist
 
     assert response.status_code == 200
     assert "confirmed" in response.text.lower()

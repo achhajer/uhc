@@ -1,0 +1,180 @@
+"""Deterministic first-pass intent routing for the structured workflow.
+
+This module intentionally does not call Gemini. Obvious requests are cheap to
+classify locally, and the caller can fall back to the existing agent for the
+actual response when no rule is decisive.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+from booking_guard import is_explicit_booking_confirmation
+from safety import detect_emergency
+from session_state import AgentSessionState
+
+
+INTENTS = (
+    "auth",
+    "emergency",
+    "symptom_routing",
+    "coverage_check",
+    "cost_estimate",
+    "provider_search",
+    "slot_search",
+    "booking_request",
+    "booking_confirmation",
+    "booking_change",
+    "live_agent",
+    "insurance_explanation",
+    "general_help",
+)
+
+
+@dataclass(frozen=True)
+class IntentDecision:
+    intent: str
+    confidence: float
+    deterministic: bool = True
+    reason: str = ""
+
+    def as_dict(self) -> dict[str, str | float | bool]:
+        return {
+            "intent": self.intent,
+            "confidence": self.confidence,
+            "deterministic": self.deterministic,
+            "reason": self.reason,
+        }
+
+
+def _normalize(text: str) -> str:
+    normalized = (text or "").lower().replace("\u2019", "'")
+    normalized = re.sub(r"[^a-z0-9$% ]", " ", normalized)
+    return re.sub(r"\s+", " ", normalized).strip()
+
+
+def _has_any(text: str, phrases: tuple[str, ...]) -> bool:
+    return any(phrase in text for phrase in phrases)
+
+
+def _decision(intent: str, confidence: float, reason: str) -> IntentDecision:
+    return IntentDecision(intent=intent, confidence=confidence, reason=reason)
+
+
+def route_intent(text: str, state: AgentSessionState) -> IntentDecision:
+    """Route one turn using safety, pending state, and deterministic rules."""
+    normalized = _normalize(text)
+
+    if detect_emergency(text)["is_emergency"]:
+        return _decision("emergency", 1.0, "emergency phrase")
+
+    if _has_any(
+        normalized,
+        ("representative", "live agent", "human", "talk to someone", "talk to a person"),
+    ):
+        return _decision("live_agent", 0.99, "human handoff phrase")
+
+    if state.pending_booking and is_explicit_booking_confirmation(text):
+        return _decision("booking_confirmation", 1.0, "explicit confirmation with pending booking")
+
+    if state.pending_booking and _has_any(
+        normalized,
+        ("cancel", "change that time", "different time", "another time", "change appointment"),
+    ):
+        return _decision("booking_change", 0.99, "pending booking change phrase")
+
+    if not state.authenticated:
+        return _decision("auth", 1.0, "member is not authenticated")
+
+    if _has_any(
+        normalized,
+        ("out of pocket", "how much", "cost", "price", "copay", "coinsurance", "deductible", "$", "%"),
+    ):
+        return _decision("cost_estimate", 0.94, "cost-sharing phrase")
+
+    if _has_any(
+        normalized,
+        (
+            "covered",
+            "coverage",
+            "does my plan cover",
+            "insurance cover",
+            "prior authorization",
+            "preauthorization",
+            "pre auth",
+        ),
+    ):
+        return _decision("coverage_check", 0.96, "coverage phrase")
+
+    if _has_any(
+        normalized,
+        ("in network", "in-network", "provider", "providers", "doctor", "doctors", "specialist"),
+    ) and _has_any(normalized, ("find", "search", "show", "which", "near", "phoenix", "scottsdale")):
+        return _decision("provider_search", 0.95, "provider search phrase")
+
+    if _has_any(
+        normalized,
+        (
+            "available slot",
+            "available time",
+            "available appointments",
+            "appointment slots",
+            "slots available",
+            "open slots",
+            "openings",
+            "appointment times",
+            "what times",
+            "schedule",
+        ),
+    ):
+        return _decision("slot_search", 0.94, "slot availability phrase")
+
+    if _has_any(normalized, ("book", "schedule an appointment", "make an appointment", "appointment for me")):
+        return _decision("booking_request", 0.95, "booking phrase")
+
+    if _has_any(
+        normalized,
+        (
+            "knee",
+            "hip",
+            "back pain",
+            "shoulder",
+            "rash",
+            "pain",
+            "hurts",
+            "symptom",
+            "what specialist",
+        ),
+    ):
+        return _decision("symptom_routing", 0.9, "symptom phrase")
+
+    if _has_any(
+        normalized,
+        ("my plan", "my benefits", "what is my plan", "explain my insurance", "deductible"),
+    ):
+        return _decision("insurance_explanation", 0.88, "insurance explanation phrase")
+
+    return _decision("general_help", 0.55, "no deterministic rule matched")
+
+
+def current_step_for_intent(
+    intent: str,
+    state: AgentSessionState,
+) -> str:
+    """Map a canonical intent to the progress-step vocabulary."""
+    if intent == "emergency":
+        return "emergency"
+    if not state.authenticated and intent == "auth":
+        return "verify"
+    if intent in {"coverage_check", "cost_estimate", "insurance_explanation"}:
+        return "coverage"
+    if intent in {"provider_search", "live_agent"}:
+        return "choose_provider" if intent == "provider_search" else "understand_need"
+    if intent == "slot_search":
+        return "pick_time"
+    if intent in {"booking_request", "booking_confirmation", "booking_change"}:
+        return "confirm" if intent != "booking_change" else "pick_time"
+    if intent == "symptom_routing":
+        return "understand_need"
+    return "understand_need" if state.authenticated else "verify"

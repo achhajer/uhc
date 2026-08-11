@@ -86,6 +86,16 @@ from privacy import (
 )
 from safety import EMERGENCY_REPLY, detect_emergency
 from tools import book_appointment as _book_appointment
+from intent_router import IntentDecision, current_step_for_intent, route_intent
+from session_state import (
+    AgentSessionState,
+    apply_turn_result,
+    get_session_state,
+    has_session_state,
+    load_session_state,
+    save_session_state,
+    state_to_dict,
+)
 
 # ---------------------------------------------------------------------------
 # Supabase client (for conversation_sessions persistence)
@@ -150,6 +160,8 @@ class MessageResponse(BaseModel):
     turn_id: str | None = None            # for frontend latency correlation
     audio_content: str | None = None      # base64-encoded MP3 from Google Cloud TTS; omitted if TTS failed
     intent: str | None = None
+    session_state: dict[str, Any] | None = None
+    ui_actions: list[dict[str, str]] = Field(default_factory=list)
     safety_flags: list[str] = Field(default_factory=list)
 
 
@@ -179,6 +191,118 @@ def _get_or_create_db_session(session_id: str) -> int:
     _db_session_pk[session_id] = pk
     log.info("Created unauthenticated conversation_session pk=%d for session_id=%s", pk, session_id)
     return pk
+
+
+def _read_persisted_state(db_pk: int) -> dict[str, Any] | None:
+    """Read state_json when migration 002 is present; fall back safely before it."""
+    try:
+        res = (
+            _supabase.table("conversation_sessions")
+            .select("state_json")
+            .eq("session_id", db_pk)
+            .execute()
+        )
+    except Exception:
+        # Existing deployments may not have applied migration_002 yet. The
+        # in-memory state helper still keeps the workflow deterministic.
+        return None
+    if not res.data:
+        return None
+    persisted = res.data[0].get("state_json")
+    return persisted if isinstance(persisted, dict) else None
+
+
+def _persist_session_state(db_pk: int, state: AgentSessionState) -> None:
+    """Persist safe workflow metadata without making state a hard DB dependency."""
+    try:
+        _supabase.table("conversation_sessions").update(
+            {
+                "state_json": state_to_dict(state),
+                "authenticated": state.authenticated,
+                "member_id": state.member_id,
+            }
+        ).eq("session_id", db_pk).execute()
+    except Exception:
+        # Keep current deployments functional until migration_002 is applied.
+        log.debug("state_json persistence unavailable; using in-memory state")
+
+
+def _ensure_session_state(session_id: str, db_pk: int) -> AgentSessionState:
+    """Hydrate state once per API session and synchronize legacy auth caches."""
+    if has_session_state(session_id):
+        state = get_session_state(session_id)
+    else:
+        state = load_session_state(
+            session_id,
+            persisted=_read_persisted_state(db_pk),
+        )
+        _persist_session_state(db_pk, state)
+
+    if state.authenticated and state.member_id is not None:
+        _session_member_id[session_id] = state.member_id
+    if state.auth_stage:
+        _auth_stage[session_id] = state.auth_stage
+    return state
+
+
+def _public_session_state(state: AgentSessionState) -> dict[str, Any]:
+    """Expose only UI-safe workflow metadata, never internal verification data."""
+    return {
+        "current_step": state.current_step,
+        "authenticated": state.authenticated,
+        "current_intent": state.current_intent,
+        "pending_booking": state.pending_booking,
+        "pending_booking_confirmed": state.pending_booking_confirmed,
+    }
+
+
+def _ui_actions_for(state: AgentSessionState) -> list[dict[str, str]]:
+    """Return compact next-step affordances for the frontend."""
+    if not state.authenticated:
+        return []
+    if state.pending_booking:
+        return [
+            {"type": "confirm_booking", "label": "Confirm appointment"},
+            {"type": "change_time", "label": "Choose another time"},
+        ]
+    if state.current_step == "coverage":
+        return [
+            {"type": "check_cost", "label": "Estimate my cost"},
+            {"type": "find_provider", "label": "Find in-network doctors"},
+        ]
+    if state.current_step == "choose_provider":
+        return [{"type": "check_slots", "label": "See available times"}]
+    if state.current_step == "pick_time":
+        return [{"type": "confirm_booking", "label": "Confirm appointment"}]
+    if state.current_step == "understand_need":
+        return [{"type": "check_coverage", "label": "Check coverage"}]
+    return []
+
+
+def _sync_state_after_turn(
+    db_pk: int,
+    state: AgentSessionState,
+    decision: IntentDecision,
+    user_text: str,
+    tool_results: list[dict],
+) -> AgentSessionState:
+    """Apply tool outcomes and persist the resulting current-step state."""
+    pending = get_pending_booking(state.session_id)
+    updated = apply_turn_result(
+        state,
+        intent=decision.intent,
+        current_step=current_step_for_intent(decision.intent, state),
+        user_text=user_text,
+        tool_results=tool_results,
+        pending_booking=pending.as_dict() if pending else None,
+    )
+    if updated.authenticated and updated.member_id is not None:
+        _session_member_id[updated.session_id] = updated.member_id
+    if updated.auth_stage:
+        _auth_stage[updated.session_id] = updated.auth_stage
+    saved = save_session_state(updated)
+    _persist_session_state(db_pk, saved)
+    return saved
 
 
 def _auth_stage_for(session_id: str) -> str:
@@ -538,6 +662,13 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
                 },
                 turn_id=turn_id,
                 intent="emergency",
+                session_state={
+                    "current_step": "emergency",
+                    "authenticated": False,
+                    "current_intent": "emergency",
+                    "pending_booking": False,
+                    "pending_booking_confirmed": False,
+                },
                 safety_flags=["emergency_detected"],
             )
 
@@ -548,9 +679,19 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
         db_pk = _get_or_create_db_session(body.session_id)
         db_session_ms = (time.perf_counter() - t0_db) * 1000.0
 
-        auth_stage = _auth_stage_for(body.session_id)
+        state = _ensure_session_state(body.session_id, db_pk)
         pending = get_pending_booking(body.session_id)
-        response_intent: str | None = None
+        routing_state = state.model_copy(
+            update={
+                "pending_booking": bool(pending),
+                "pending_booking_confirmed": bool(
+                    pending and pending.pending_booking_confirmed
+                ),
+            }
+        )
+        auth_stage = routing_state.auth_stage or _auth_stage_for(body.session_id)
+        decision = route_intent(body.text, routing_state)
+        response_intent: str | None = decision.intent
 
         # P0 transaction guard: explicit confirmation is handled without an
         # LLM interpretation and calls the existing DB tool exactly once.
@@ -603,6 +744,13 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
         _update_auth_stage(
             body.session_id, body.text, tool_results, current_stage=auth_stage
         )
+        state = _sync_state_after_turn(
+            db_pk,
+            routing_state,
+            decision,
+            body.text,
+            tool_results,
+        )
 
         # 3. Synthesize speech via Google Cloud TTS (best-effort; falls back to browser TTS on failure)
         import base64 as _b64
@@ -649,6 +797,8 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
             data={
                 "session_id": body.session_id,
                 "db_pk": db_pk,
+                "intent": response_intent,
+                "conversation_step": state.current_step,
                 "user_text_len": len(body.text),
                 "reply_text_len": len(reply_text),
                 "tools_called": [t["tool"] for t in tool_results],
@@ -680,9 +830,10 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
             "reply_text": effective_reply,
             "structured_data": structured_data,
             "turn_id": turn_id,
+            "intent": response_intent,
+            "session_state": _public_session_state(state),
+            "ui_actions": _ui_actions_for(state),
         }
-        if response_intent is not None:
-            response_kwargs["intent"] = response_intent
         if audio_content is not None:
             response_kwargs["audio_content"] = audio_content
 
@@ -717,10 +868,31 @@ def agent_stream(body: MessageRequest):
                 "type": "emergency",
                 "data": {"action": "call_911"},
             }
+            metadata = {
+                "intent": "emergency",
+                "session_state": {
+                    "current_step": "emergency",
+                    "authenticated": False,
+                    "current_intent": "emergency",
+                    "pending_booking": False,
+                    "pending_booking_confirmed": False,
+                },
+                "ui_actions": [],
+            }
         else:
             # Keep stream session setup consistent with /agent/message.
-            _get_or_create_db_session(body.session_id)
+            db_pk = _get_or_create_db_session(body.session_id)
+            state = _ensure_session_state(body.session_id, db_pk)
             pending = get_pending_booking(body.session_id)
+            routing_state = state.model_copy(
+                update={
+                    "pending_booking": bool(pending),
+                    "pending_booking_confirmed": bool(
+                        pending and pending.pending_booking_confirmed
+                    ),
+                }
+            )
+            decision = route_intent(body.text, routing_state)
             if pending and (
                 body.confirmed or is_explicit_booking_confirmation(body.text)
             ):
@@ -762,6 +934,24 @@ def agent_stream(body: MessageRequest):
                     body.text, body.session_id
                 )
             structured_data = _pick_structured_data(tool_results)
+            _update_auth_stage(
+                body.session_id,
+                body.text,
+                tool_results,
+                current_stage=routing_state.auth_stage or "awaiting_ssn",
+            )
+            state = _sync_state_after_turn(
+                db_pk,
+                routing_state,
+                decision,
+                body.text,
+                tool_results,
+            )
+            metadata = {
+                "intent": decision.intent,
+                "session_state": _public_session_state(state),
+                "ui_actions": _ui_actions_for(state),
+            }
     finally:
         active_session_id.reset(t_sess_token)
         current_turn_tools.reset(t_tools_token)
@@ -774,6 +964,7 @@ def agent_stream(body: MessageRequest):
         events.append(
             f"data: {json.dumps({'type': 'structured_data', 'data': structured_data})}\n\n"
         )
+    events.append(f"data: {json.dumps({'type': 'metadata', **metadata})}\n\n")
     events.append("data: [DONE]\n\n")
 
     def event_generator():

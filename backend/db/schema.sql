@@ -114,5 +114,6 @@ CREATE TABLE IF NOT EXISTS conversation_sessions (
     authenticated   BOOLEAN     NOT NULL DEFAULT FALSE,
     auth_attempts   INT         NOT NULL DEFAULT 0,
     transcript_json JSONB       NOT NULL DEFAULT '[]'::jsonb,
+    state_json      JSONB       NOT NULL DEFAULT '{}'::jsonb,
     started_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
