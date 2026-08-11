@@ -25,7 +25,9 @@ except ImportError:
     pass
 
 from supabase import create_client, Client
+from booking_guard import BookingConfirmationRequired, booking_execution_is_authorized
 from logger import time_tool
+from safety import EMERGENCY_PHRASES, detect_emergency
 
 # ---------------------------------------------------------------------------
 # Supabase client (module-level singleton)
@@ -40,24 +42,8 @@ _supabase: Client = create_client(
 # Any symptom description containing one of these phrases triggers the flag,
 # even if it doesn't match a DB keyword exactly.
 # ---------------------------------------------------------------------------
-_EMERGENCY_PHRASES: list[str] = [
-    "chest pain",
-    "chest tightness",
-    "difficulty breathing",
-    "can't breathe",
-    "cannot breathe",
-    "shortness of breath",
-    "stroke",
-    "face drooping",
-    "arm weakness",
-    "speech difficulty",
-    "severe bleeding",
-    "uncontrolled bleeding",
-    "unconscious",
-    "not breathing",
-    "heart attack",
-    "crushing pressure",
-]
+# Backwards-compatible alias; the vocabulary itself is owned by safety.py.
+_EMERGENCY_PHRASES = EMERGENCY_PHRASES
 
 # ---------------------------------------------------------------------------
 # In-Memory Cache Helpers for Static DB Tables
@@ -325,7 +311,7 @@ def match_specialist(symptom_description: str) -> dict:
     desc_lower = symptom_description.lower()
 
     # --- Step 1: emergency pre-check ---
-    emergency_triggered = any(phrase in desc_lower for phrase in _EMERGENCY_PHRASES)
+    emergency_triggered = bool(detect_emergency(symptom_description)["is_emergency"])
 
     # --- Step 2: fetch keywords from cached DB table ---
     keywords = _get_cached_symptom_keywords()
@@ -683,6 +669,12 @@ def book_appointment(
     Raises:
         ValueError — slot already booked or not found.
     """
+    # Only the application-level booking guard may authorize this DB write.
+    if not booking_execution_is_authorized():
+        raise BookingConfirmationRequired(
+            "Please explicitly confirm the selected appointment before booking."
+        )
+
     # --- Guard: verify slot availability atomically-ish ---
     slot_res = (
         _supabase.table("appointment_slots")
@@ -739,6 +731,10 @@ def book_appointment(
 
     return {
         "appointment_id":   appt["appointment_id"],
+        "member_id":        member_id,
+        "provider_id":      provider_id,
+        "slot_id":          slot_id,
+        "procedure_code":   procedure_code,
         "status":           appt["status"],
         "confirmation_details": {
             "datetime":       slot["datetime"],

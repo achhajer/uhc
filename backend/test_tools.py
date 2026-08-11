@@ -24,6 +24,11 @@ except ImportError:
     pass
 
 from supabase import create_client
+from booking_guard import (
+    confirm_pending_booking,
+    execute_confirmed_booking,
+    register_pending_booking,
+)
 
 # Import the module under test
 from tools import (
@@ -401,12 +406,16 @@ check("get_available_slots - 0-day range -> empty list", t_get_available_slots_z
 # T20. book_appointment - actually books a real slot
 # ---------------------------------------------------------------------------
 def t_book_appointment():
-    appt = book_appointment(
-        member_id      = member_gold["member_id"],
-        provider_id    = ortho_phoenix["provider_id"],
-        slot_id        = test_slot["slot_id"],
-        procedure_code = "CPT-99213",
+    session_id = f"tool-book-{member_gold['member_id']}-{test_slot['slot_id']}"
+    register_pending_booking(
+        session_id,
+        member_gold["member_id"],
+        ortho_phoenix["provider_id"],
+        test_slot["slot_id"],
+        "CPT-99213",
     )
+    confirm_pending_booking(session_id)
+    appt = execute_confirmed_booking(session_id, book_appointment)
     ok = (
         appt["appointment_id"] is not None
         and appt["status"] == "scheduled"
@@ -422,13 +431,17 @@ check("book_appointment - inserts appointment, returns confirmation", t_book_app
 # T21. book_appointment - double-booking same slot raises ValueError
 # ---------------------------------------------------------------------------
 def t_book_appointment_double():
+    session_id = f"tool-double-{member_gold['member_id']}-{test_slot['slot_id']}"
+    register_pending_booking(
+        session_id,
+        member_gold["member_id"],
+        ortho_phoenix["provider_id"],
+        test_slot["slot_id"],
+        "CPT-99213",
+    )
+    confirm_pending_booking(session_id)
     try:
-        book_appointment(
-            member_id      = member_gold["member_id"],
-            provider_id    = ortho_phoenix["provider_id"],
-            slot_id        = test_slot["slot_id"],   # already booked above
-            procedure_code = "CPT-99213",
-        )
+        execute_confirmed_booking(session_id, book_appointment)
         return False, "Expected ValueError not raised on double-booking"
     except ValueError as e:
         return True, f"Correctly blocked: {e}"
@@ -454,13 +467,17 @@ def t_book_appointment_wrong_provider():
     if not fresh_slots:
         return True, "No fresh slots to test with (acceptable)"
     fresh_slot = fresh_slots[0]
+    session_id = f"tool-wrong-provider-{fresh_slot['slot_id']}"
+    register_pending_booking(
+        session_id,
+        member_gold["member_id"],
+        cardio_scottsdale["provider_id"],
+        fresh_slot["slot_id"],
+        "CPT-93000",
+    )
+    confirm_pending_booking(session_id)
     try:
-        book_appointment(
-            member_id      = member_gold["member_id"],
-            provider_id    = cardio_scottsdale["provider_id"],  # wrong provider
-            slot_id        = fresh_slot["slot_id"],
-            procedure_code = "CPT-93000",
-        )
+        execute_confirmed_booking(session_id, book_appointment)
         return False, "Expected ValueError for provider/slot mismatch"
     except ValueError as e:
         return True, f"Correctly blocked: {e}"

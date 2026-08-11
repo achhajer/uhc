@@ -31,6 +31,7 @@ from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
 
 # Import compiled agent graph
 from agent import graph, get_config
+from privacy import redact_sensitive_user_text, sanitize_log_payload
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -55,7 +56,7 @@ def run_turn(user_text: str, config: dict) -> str:
     """
     print()
     _print_divider()
-    print(f"  You: {user_text}")
+    print(f"  You: {redact_sensitive_user_text(user_text)}")
     _print_divider()
 
     final_reply: str = ""
@@ -86,7 +87,7 @@ def run_turn(user_text: str, config: dict) -> str:
                         for tc in getattr(msg, "tool_calls", []):
                             print(f"\n  [TOOL CALL] {tc['name']}")
                             print(textwrap.indent(
-                                _fmt_json(tc.get("args", {})), "    "
+                                _fmt_json(sanitize_log_payload(tc.get("args", {}))), "    "
                             ))
                         if not getattr(msg, "tool_calls", []):
                             if isinstance(msg.content, list):

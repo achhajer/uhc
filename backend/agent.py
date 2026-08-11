@@ -35,6 +35,13 @@ from langchain_core.tools import tool
 from langchain_core.messages import SystemMessage
 from langgraph.prebuilt import create_react_agent
 from langgraph.checkpoint.memory import MemorySaver
+from booking_guard import (
+    BookingStateError,
+    execute_confirmed_booking,
+    get_pending_booking,
+    register_pending_booking,
+)
+from logger import active_session_id
 
 # ---------------------------------------------------------------------------
 # Import verified Phase-2 tool functions -- do NOT rewrite them here.
@@ -216,7 +223,37 @@ def book_appointment(
         slot_id: Slot ID the member confirmed from get_available_slots.
         procedure_code: CPT code for the visit (e.g. "CPT-99213").
     """
-    return _book_appointment(member_id, provider_id, slot_id, procedure_code)
+    # The model can request a booking, but it cannot authorize the transaction.
+    # The HTTP layer handles explicit confirmation deterministically; this
+    # wrapper is the second line of defense for any direct LLM tool attempt.
+    session_id = active_session_id.get()
+    pending = get_pending_booking(session_id)
+
+    if session_id and pending and pending.pending_booking_confirmed:
+        try:
+            return execute_confirmed_booking(session_id, _book_appointment)
+        except BookingStateError as exc:
+            return {
+                "booked": False,
+                "status": "booking_rejected",
+                "error_code": "BOOKING_STATE_INVALID",
+                "message": str(exc),
+            }
+
+    pending = register_pending_booking(
+        session_id=session_id,
+        member_id=member_id,
+        provider_id=provider_id,
+        slot_id=slot_id,
+        procedure_code=procedure_code,
+    )
+    return {
+        "booked": False,
+        "status": "confirmation_required",
+        "error_code": "BOOKING_CONFIRMATION_REQUIRED",
+        "message": "The appointment is ready. Ask the member to explicitly confirm before booking.",
+        "pending_booking": pending.as_dict() if pending else None,
+    }
 
 
 # ===========================================================================

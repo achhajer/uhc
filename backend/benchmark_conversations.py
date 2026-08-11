@@ -19,6 +19,11 @@ import time
 import uuid
 import requests
 
+from privacy import redact_sensitive_user_text, sanitize_log_payload
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
 BACKEND_URL = "http://localhost:8000"
 RESULTS_PATH = os.path.join(os.path.dirname(__file__), "logs", "benchmark_results.jsonl")
 
@@ -27,6 +32,7 @@ os.makedirs(os.path.join(os.path.dirname(__file__), "logs"), exist_ok=True)
 
 def post_turn(session_id: str, text: str, label: str = "") -> dict:
     """POST one turn and return parsed response with timing."""
+    safe_text = redact_sensitive_user_text(text)
     t0 = time.perf_counter()
     try:
         r = requests.post(
@@ -39,7 +45,7 @@ def post_turn(session_id: str, text: str, label: str = "") -> dict:
             data = r.json()
             return {
                 "label":      label,
-                "text":       text,
+                "text":       safe_text,
                 "reply":      data.get("reply_text", ""),
                 "turn_id":    data.get("turn_id"),
                 "total_ms":   round(elapsed_ms, 1),
@@ -47,12 +53,12 @@ def post_turn(session_id: str, text: str, label: str = "") -> dict:
             }
         else:
             return {
-                "label": label, "text": text, "reply": f"HTTP {r.status_code}: {r.text[:200]}",
+                "label": label, "text": safe_text, "reply": f"HTTP {r.status_code}: {r.text[:200]}",
                 "total_ms": round(elapsed_ms, 1), "ok": False,
             }
     except Exception as exc:
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        return {"label": label, "text": text, "reply": f"ERROR: {exc}", "total_ms": round(elapsed_ms, 1), "ok": False}
+        return {"label": label, "text": safe_text, "reply": f"ERROR: {exc}", "total_ms": round(elapsed_ms, 1), "ok": False}
 
 
 def run_scenario(name: str, turns: list[tuple[str, str]], validations: list[dict] | None = None) -> list[dict]:
@@ -83,7 +89,7 @@ def run_scenario(name: str, turns: list[tuple[str, str]], validations: list[dict
         llm_str  = f"{llm_ms:.0f}ms"  if llm_ms  is not None else "?"
         tool_str = f"{tool_ms:.0f}ms" if tool_ms is not None else "?"
         print(f"  [{status}] {label}")
-        print(f"         User:  {text[:80]}")
+        print(f"         User:  {result['text'][:80]}")
         print(f"         Agent: {result['reply'][:120]}")
         print(f"         Time:  total={result['total_ms']:.0f}ms | llm={llm_str} | tools={tool_str}")
 
@@ -163,7 +169,8 @@ def save_results(all_results: list[dict]):
         run_id = uuid.uuid4().hex[:8]
         run_ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         for r in all_results:
-            f.write(json.dumps({"run_id": run_id, "run_ts": run_ts, **r}, default=str) + "\n")
+            safe_record = sanitize_log_payload({"run_id": run_id, "run_ts": run_ts, **r})
+            f.write(json.dumps(safe_record, default=str) + "\n")
     print(f"\n  Results saved to: {RESULTS_PATH}")
 
 

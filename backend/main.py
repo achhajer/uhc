@@ -47,12 +47,13 @@ except ImportError:
 from fastapi import FastAPI, HTTPException, BackgroundTasks
 from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
 from supabase import create_client, Client
 
 # Reuse the compiled graph and config helper from Phase 3/4.5b
 from agent import graph, get_graph, get_config
+from tts import synthesize_speech
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -67,6 +68,24 @@ from logger import (
     new_turn_id,
     write_session_turn_log,
 )
+from booking_guard import (
+    BookingConfirmationRequired,
+    BookingStateError,
+    confirm_pending_booking,
+    execute_confirmed_booking,
+    get_pending_booking,
+    is_first_slot_selection_request,
+    is_explicit_booking_confirmation,
+    register_pending_booking,
+)
+from privacy import (
+    REDACTED_VERIFICATION_INPUT,
+    is_sensitive_auth_turn,
+    redact_sensitive_user_text,
+    sanitize_log_payload,
+)
+from safety import EMERGENCY_REPLY, detect_emergency
+from tools import book_appointment as _book_appointment
 
 # ---------------------------------------------------------------------------
 # Supabase client (for conversation_sessions persistence)
@@ -81,6 +100,7 @@ _supabase: Client = create_client(
 # ---------------------------------------------------------------------------
 _db_session_pk: dict[str, int] = {}
 _session_member_id: dict[str, int] = {}
+_auth_stage: dict[str, str] = {}
 
 # ---------------------------------------------------------------------------
 # Structured-data priority for frontend card rendering.
@@ -121,12 +141,16 @@ app.add_middleware(
 class MessageRequest(BaseModel):
     session_id: str   # client-generated session UUID/string
     text: str         # user spoken or typed message
+    confirmed: bool = False  # deterministic UI/API confirmation flag
 
 
 class MessageResponse(BaseModel):
     reply_text: str
     structured_data: dict | None = None   # member_card or tool result + type tag
     turn_id: str | None = None            # for frontend latency correlation
+    audio_content: str | None = None      # base64-encoded MP3 from Google Cloud TTS; omitted if TTS failed
+    intent: str | None = None
+    safety_flags: list[str] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -157,8 +181,40 @@ def _get_or_create_db_session(session_id: str) -> int:
     return pk
 
 
+def _auth_stage_for(session_id: str) -> str:
+    """Return the local auth stage used to scope privacy redaction."""
+    if session_id in _session_member_id:
+        return "complete"
+    return _auth_stage.get(session_id, "awaiting_ssn")
+
+
+def _update_auth_stage(
+    session_id: str,
+    user_text: str,
+    tool_results: list[dict],
+    current_stage: str,
+) -> None:
+    """Advance only the small auth-context marker needed by the sanitizer."""
+    auth_results = [
+        result.get("result")
+        for result in tool_results
+        if result.get("tool") == "authenticate_member"
+    ]
+    if any(isinstance(result, dict) and result.get("authenticated") for result in auth_results):
+        _auth_stage[session_id] = "complete"
+        return
+    if auth_results:
+        _auth_stage[session_id] = "awaiting_ssn"
+        return
+    if current_stage == "awaiting_ssn" and is_sensitive_auth_turn(
+        user_text, auth_stage=current_stage
+    ):
+        _auth_stage[session_id] = "awaiting_birth_year"
+
+
 def _append_to_transcript(db_pk: int, user_text: str, reply_text: str,
-                           tool_calls_summary: list[dict]) -> None:
+                           tool_calls_summary: list[dict],
+                           auth_stage: str | None = None) -> None:
     """Append this turn's messages to the JSONB transcript in Supabase."""
     ts = datetime.now(timezone.utc).isoformat()
     res = (
@@ -169,12 +225,27 @@ def _append_to_transcript(db_pk: int, user_text: str, reply_text: str,
     )
     if not res.data:
         return
-    current: list = res.data[0].get("transcript_json") or []
+    current: list = sanitize_log_payload(
+        res.data[0].get("transcript_json") or [],
+        auth_stage=auth_stage,
+    )
 
-    current.append({"role": "user",      "content": user_text,   "ts": ts})
+    safe_user_text = redact_sensitive_user_text(user_text, auth_stage=auth_stage)
+    user_entry = {"role": "user", "content": safe_user_text, "ts": ts}
+    if safe_user_text == REDACTED_VERIFICATION_INPUT:
+        user_entry["sensitive"] = True
+    current.append(user_entry)
     if tool_calls_summary:
-        current.append({"role": "tools", "calls": tool_calls_summary, "ts": ts})
-    current.append({"role": "assistant", "content": reply_text,   "ts": ts})
+        current.append({
+            "role": "tools",
+            "calls": sanitize_log_payload(tool_calls_summary, auth_stage=auth_stage),
+            "ts": ts,
+        })
+    current.append({
+        "role": "assistant",
+        "content": redact_sensitive_user_text(reply_text, auth_stage=auth_stage),
+        "ts": ts,
+    })
 
     _supabase.table("conversation_sessions").update(
         {"transcript_json": current}
@@ -267,6 +338,33 @@ def _run_agent_turn(text: str, session_id: str) -> tuple[str, list[dict], dict]:
                                         _session_member_id[session_id] = int(result_data["member_id"])
                                     except (ValueError, TypeError):
                                         pass
+
+                            # Stage the first live slot when the member has
+                            # explicitly asked for the earliest/first one.
+                            # This covers agents that ask for confirmation
+                            # immediately after slot lookup without calling
+                            # book_appointment until the next turn.
+                            if (
+                                msg.name == "get_available_slots"
+                                and is_first_slot_selection_request(text)
+                                and isinstance(result_data, list)
+                                and result_data
+                                and _session_member_id.get(session_id) is not None
+                            ):
+                                first_slot = result_data[0]
+                                try:
+                                    register_pending_booking(
+                                        session_id=session_id,
+                                        member_id=_session_member_id[session_id],
+                                        provider_id=int(call_meta.get("args", {}).get("provider_id")),
+                                        slot_id=int(first_slot["slot_id"]),
+                                        procedure_code="CPT-99213",
+                                        slot_datetime=first_slot.get("datetime"),
+                                    )
+                                except (KeyError, TypeError, ValueError):
+                                    # Leave malformed/unavailable tool output
+                                    # to the normal conversational error path.
+                                    pass
 
                             log.info("Tool %s returned %d chars",
                                      msg.name, len(str(result_data)))
@@ -415,12 +513,34 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
     if not body.text.strip():
         raise HTTPException(status_code=422, detail="text must not be empty")
 
+    emergency = detect_emergency(body.text)
     t_sess_token  = active_session_id.set(body.session_id)
     t_tools_token = current_turn_tools.set([])
     turn_id       = new_turn_id()
     t_tid_token   = current_turn_id.set(turn_id)
 
     try:
+        # P0 safety guard: this branch runs before session lookup, auth, graph,
+        # coverage, provider, or appointment processing.
+        if emergency["is_emergency"]:
+            log_analytics_event(
+                event_type="emergency_detected",
+                data={
+                    "session_id": body.session_id,
+                    "severity": emergency["severity"],
+                },
+            )
+            return MessageResponse(
+                reply_text=EMERGENCY_REPLY,
+                structured_data={
+                    "type": "emergency",
+                    "data": {"action": "call_911"},
+                },
+                turn_id=turn_id,
+                intent="emergency",
+                safety_flags=["emergency_detected"],
+            )
+
         t_start = time.perf_counter()
 
         # 1. Ensure DB session row exists
@@ -428,12 +548,77 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
         db_pk = _get_or_create_db_session(body.session_id)
         db_session_ms = (time.perf_counter() - t0_db) * 1000.0
 
-        # 2. Run the agent turn
-        t0_agent = time.perf_counter()
-        reply_text, tool_results, turn_timing = _run_agent_turn(body.text, body.session_id)
-        agent_turn_ms = (time.perf_counter() - t0_agent) * 1000.0
+        auth_stage = _auth_stage_for(body.session_id)
+        pending = get_pending_booking(body.session_id)
+        response_intent: str | None = None
 
-        # 3. Pick best structured_data for frontend card rendering
+        # P0 transaction guard: explicit confirmation is handled without an
+        # LLM interpretation and calls the existing DB tool exactly once.
+        if pending and (
+            body.confirmed or is_explicit_booking_confirmation(body.text)
+        ):
+            try:
+                confirm_pending_booking(body.session_id)
+                t0_agent = time.perf_counter()
+                booking_result = execute_confirmed_booking(
+                    body.session_id, _book_appointment
+                )
+                agent_turn_ms = (time.perf_counter() - t0_agent) * 1000.0
+            except (BookingConfirmationRequired, BookingStateError) as exc:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "BOOKING_CONFIRMATION_REQUIRED",
+                        "message": str(exc),
+                    },
+                ) from exc
+
+            details = booking_result.get("confirmation_details") or {}
+            reply_text = (
+                f"Your appointment is confirmed with {details.get('provider_name', 'the selected provider')} "
+                f"for {details.get('datetime', 'the selected time')}. "
+                f"Confirmation number {booking_result.get('appointment_id')}."
+            )
+            tool_results = [{
+                "tool": "book_appointment",
+                "args": {
+                    "member_id": pending.member_id,
+                    "provider_id": pending.provider_id,
+                    "slot_id": pending.slot_id,
+                    "procedure_code": pending.procedure_code,
+                },
+                "result": booking_result,
+            }]
+            turn_timing = {"llm_ms": 0.0, "tool_ms": 0.0}
+            response_intent = "booking_confirmation"
+        else:
+            # 2. Run the agent turn. The wrapped booking tool can only return a
+            # confirmation-required result until this branch is reached.
+            t0_agent = time.perf_counter()
+            reply_text, tool_results, turn_timing = _run_agent_turn(
+                body.text, body.session_id
+            )
+            agent_turn_ms = (time.perf_counter() - t0_agent) * 1000.0
+
+        _update_auth_stage(
+            body.session_id, body.text, tool_results, current_stage=auth_stage
+        )
+
+        # 3. Synthesize speech via Google Cloud TTS (best-effort; falls back to browser TTS on failure)
+        import base64 as _b64
+        audio_content: str | None = None
+        effective_reply = reply_text or "(no reply generated)"
+        if effective_reply.strip():
+            t0_tts = time.perf_counter()
+            tts_bytes = synthesize_speech(effective_reply)
+            tts_ms = (time.perf_counter() - t0_tts) * 1000.0
+            if tts_bytes:
+                audio_content = _b64.b64encode(tts_bytes).decode("utf-8")
+                log.info("Cloud TTS synthesized %d bytes in %.1fms", len(tts_bytes), tts_ms)
+            else:
+                log.info("Cloud TTS unavailable (%.1fms) — frontend will use browser TTS", tts_ms)
+
+        # 4. Pick best structured_data for frontend card rendering
         structured_data = _pick_structured_data(tool_results)
 
         total_duration_ms = (time.perf_counter() - t_start) * 1000.0
@@ -455,6 +640,7 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
             body.text,
             reply_text,
             tools_called_summary,
+            auth_stage,
         )
 
         # Log turn level performance metrics to analytics.jsonl
@@ -486,13 +672,21 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
             transcript_ms=0.0,
             total_duration_ms=total_duration_ms,
             tools_called=captured_tools,
+            auth_stage=auth_stage,
         )
 
-        return MessageResponse(
-            reply_text=reply_text or "(no reply generated)",
-            structured_data=structured_data,
-            turn_id=turn_id,
-        )
+        # Build response — only include audio_content if Cloud TTS succeeded
+        response_kwargs: dict = {
+            "reply_text": effective_reply,
+            "structured_data": structured_data,
+            "turn_id": turn_id,
+        }
+        if response_intent is not None:
+            response_kwargs["intent"] = response_intent
+        if audio_content is not None:
+            response_kwargs["audio_content"] = audio_content
+
+        return MessageResponse(**response_kwargs)
     finally:
         active_session_id.reset(t_sess_token)
         current_turn_tools.reset(t_tools_token)
@@ -508,17 +702,81 @@ def agent_stream(body: MessageRequest):
     if not body.text.strip():
         raise HTTPException(status_code=422, detail="text must not be empty")
 
+    emergency = detect_emergency(body.text)
+
+    # Prepare the response under the request context. A sync generator may be
+    # resumed on another worker context by Starlette, so ContextVar tokens must
+    # not span a yield point.
+    t_sess_token = active_session_id.set(body.session_id)
+    t_tools_token = current_turn_tools.set([])
+    t_tid_token = current_turn_id.set(new_turn_id())
+    try:
+        if emergency["is_emergency"]:
+            reply_text = EMERGENCY_REPLY
+            structured_data = {
+                "type": "emergency",
+                "data": {"action": "call_911"},
+            }
+        else:
+            # Keep stream session setup consistent with /agent/message.
+            _get_or_create_db_session(body.session_id)
+            pending = get_pending_booking(body.session_id)
+            if pending and (
+                body.confirmed or is_explicit_booking_confirmation(body.text)
+            ):
+                try:
+                    confirm_pending_booking(body.session_id)
+                    booking_result = execute_confirmed_booking(
+                        body.session_id, _book_appointment
+                    )
+                except (BookingConfirmationRequired, BookingStateError) as exc:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "code": "BOOKING_CONFIRMATION_REQUIRED",
+                            "message": str(exc),
+                        },
+                    ) from exc
+
+                details = booking_result.get("confirmation_details") or {}
+                reply_text = (
+                    f"Your appointment is confirmed with {details.get('provider_name', 'the selected provider')} "
+                    f"for {details.get('datetime', 'the selected time')}. "
+                    f"Confirmation number {booking_result.get('appointment_id')}."
+                )
+                tool_results = [{
+                    "tool": "book_appointment",
+                    "args": {
+                        "member_id": pending.member_id,
+                        "provider_id": pending.provider_id,
+                        "slot_id": pending.slot_id,
+                        "procedure_code": pending.procedure_code,
+                    },
+                    "result": booking_result,
+                }]
+            else:
+                # _run_agent_turn returns (reply, tools, timing); the timing
+                # value was previously omitted here and caused tuple-unpack
+                # failures for every stream request.
+                reply_text, tool_results, _turn_timing = _run_agent_turn(
+                    body.text, body.session_id
+                )
+            structured_data = _pick_structured_data(tool_results)
+    finally:
+        active_session_id.reset(t_sess_token)
+        current_turn_tools.reset(t_tools_token)
+        current_turn_id.reset(t_tid_token)
+
+    events = [
+        f"data: {json.dumps({'type': 'token', 'content': reply_text})}\n\n",
+    ]
+    if structured_data:
+        events.append(
+            f"data: {json.dumps({'type': 'structured_data', 'data': structured_data})}\n\n"
+        )
+    events.append("data: [DONE]\n\n")
+
     def event_generator():
-        reply_text, tool_results = _run_agent_turn(body.text, body.session_id)
-        structured_data = _pick_structured_data(tool_results)
-        
-        # Send text payload
-        yield f"data: {json.dumps({'type': 'token', 'content': reply_text})}\n\n"
-        
-        # Send structured data payload if present
-        if structured_data:
-            yield f"data: {json.dumps({'type': 'structured_data', 'data': structured_data})}\n\n"
-            
-        yield "data: [DONE]\n\n"
+        yield from events
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")

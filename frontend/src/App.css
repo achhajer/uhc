@@ -350,6 +350,21 @@
   border: 1.5px solid #a7f3d0;
 }
 
+.booking-pending-card {
+  background: #fffbeb;
+  border-color: #f59e0b;
+}
+
+.emergency-card {
+  background: #fff1f2;
+  border: 2px solid #be123c;
+  color: #881337;
+}
+
+.emergency-card .card-title {
+  color: #9f1239;
+}
+
 .booking-detail-row {
   display: flex;
   justify-content: space-between;

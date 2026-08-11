@@ -7,6 +7,7 @@ import uuid
 from fastapi import BackgroundTasks
 from main import MessageRequest, agent_message
 from logger import ANALYTICS_LOG_PATH
+from privacy import redact_sensitive_user_text
 
 def test_full_turn_flow():
     session_id = f"test-flow-{uuid.uuid4().hex[:8]}"
@@ -21,7 +22,7 @@ def test_full_turn_flow():
     ]
 
     for idx, msg_text in enumerate(messages, 1):
-        print(f"\n--- Turn {idx}: User >> '{msg_text}' ---")
+        print(f"\n--- Turn {idx}: User >> '{redact_sensitive_user_text(msg_text)}' ---")
         req = MessageRequest(session_id=session_id, text=msg_text)
         bg = BackgroundTasks()
         resp = agent_message(req, bg)

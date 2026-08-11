@@ -22,6 +22,11 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 from functools import wraps
 
+from privacy import (
+    redact_sensitive_user_text,
+    sanitize_log_payload,
+)
+
 # Ensure logs directory structure exists
 LOGS_DIR = os.path.join(os.path.dirname(__file__), "logs")
 SESSIONS_LOGS_DIR = os.path.join(LOGS_DIR, "sessions")
@@ -70,16 +75,12 @@ if not log.handlers:
 # ---------------------------------------------------------------------------
 # Helpers & Sanitization
 # ---------------------------------------------------------------------------
-def sanitize_args(args: dict[str, Any]) -> dict[str, Any]:
-    """
-    Mask sensitive arguments (e.g. SSN) for persistent log privacy.
-    """
-    sanitized = dict(args)
-    if "last4_ssn_spoken" in sanitized and sanitized["last4_ssn_spoken"]:
-        sanitized["last4_ssn_spoken"] = "****"
-    if "ssn" in sanitized and sanitized["ssn"]:
-        sanitized["ssn"] = "****"
-    return sanitized
+def sanitize_args(
+    args: dict[str, Any],
+    auth_stage: str | None = None,
+) -> dict[str, Any]:
+    """Apply the shared privacy sanitizer to tool arguments."""
+    return sanitize_log_payload(args, auth_stage=auth_stage)
 
 
 def get_session_log_path(session_id: str) -> str:
@@ -104,7 +105,7 @@ def log_analytics_event(event_type: str, data: dict[str, Any]) -> None:
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "event_type": event_type,
         "turn_id": turn_id,
-        **data,
+        **sanitize_log_payload(data),
     }
     try:
         with open(ANALYTICS_LOG_PATH, "a", encoding="utf-8") as f:
@@ -127,6 +128,8 @@ def log_tool_execution(
     """
     clean_args = sanitize_args(args)
     sess_id = session_id or active_session_id.get()
+    clean_result = sanitize_log_payload(result_summary)
+    clean_error = sanitize_log_payload({"error": error}).get("error")
     
     tool_event = {
         "session_id": sess_id,
@@ -134,8 +137,8 @@ def log_tool_execution(
         "duration_ms": round(duration_ms, 2),
         "success": success,
         "args": clean_args,
-        "result_summary": result_summary,
-        "error": error,
+        "result_summary": clean_result,
+        "error": clean_error,
     }
 
     # Record in active turn context if present
@@ -147,8 +150,8 @@ def log_tool_execution(
         f"[TOOL] {tool_name} completed in {duration_ms:.2f}ms | "
         f"status={'SUCCESS' if success else 'ERROR'} | session={sess_id}"
     )
-    if error:
-        log_msg += f" | error={error}"
+    if clean_error:
+        log_msg += f" | error={clean_error}"
     log.info(log_msg)
 
     log_analytics_event(
@@ -159,8 +162,8 @@ def log_tool_execution(
             "duration_ms": round(duration_ms, 2),
             "success": success,
             "args": clean_args,
-            "result_summary": str(result_summary)[:200] if result_summary is not None else None,
-            "error": error,
+            "result_summary": str(clean_result)[:200] if clean_result is not None else None,
+            "error": clean_error,
         },
     )
 
@@ -216,6 +219,7 @@ def write_session_turn_log(
     transcript_ms: float,
     total_duration_ms: float,
     tools_called: list[dict],
+    auth_stage: str | None = None,
 ) -> str:
     """
     Format and append a pretty, readable turn log to the session-specific log file.
@@ -228,7 +232,10 @@ def write_session_turn_log(
     lines.append("=" * 80)
     lines.append(f"CONVERSATION SESSION : {session_id}")
     lines.append(f"TIMESTAMP            : {now_str}")
-    lines.append(f"USER PROMPT          : \"{user_prompt}\"")
+    safe_user_prompt = redact_sensitive_user_text(user_prompt, auth_stage=auth_stage)
+    safe_reply_text = redact_sensitive_user_text(reply_text, auth_stage=auth_stage)
+    safe_tools_called = sanitize_log_payload(tools_called, auth_stage=auth_stage)
+    lines.append(f"USER PROMPT          : \"{safe_user_prompt}\"")
     lines.append("=" * 80)
     lines.append("")
     lines.append("[TIMING & METHOD EXECUTION BREAKDOWN]")
@@ -236,9 +243,9 @@ def write_session_turn_log(
     lines.append(f"⏱️  1. DB Session Retrieval         : {db_session_ms:>8.2f} ms  | Status: SUCCESS")
     lines.append(f"⏱️  2. Agent Execution (LLM + Tools): {agent_turn_ms:>8.2f} ms  | Status: SUCCESS")
 
-    if tools_called:
-        for idx, tool in enumerate(tools_called, 1):
-            is_last_tool = (idx == len(tools_called))
+    if safe_tools_called:
+        for idx, tool in enumerate(safe_tools_called, 1):
+            is_last_tool = (idx == len(safe_tools_called))
             t_prefix = "└─" if is_last_tool else "├─"
             c_prefix = "  " if is_last_tool else "│ "
 
@@ -260,7 +267,7 @@ def write_session_turn_log(
     lines.append("-" * 80)
     lines.append("")
     lines.append("[AGENT SPOKEN REPLY]")
-    lines.append(f"\"{reply_text}\"")
+    lines.append(f"\"{safe_reply_text}\"")
     lines.append("=" * 80)
     lines.append("\n\n")
 

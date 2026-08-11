@@ -22,14 +22,18 @@ try:
 except ImportError:
     pass
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
 from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
 from agent import graph, get_config
+from privacy import redact_sensitive_user_text, sanitize_log_payload
 
 
 def run_turn(user_text: str, config: dict) -> str:
     print()
     print("-" * 64)
-    print(f"  You: {user_text}")
+    print(f"  You: {redact_sensitive_user_text(user_text)}")
     print("-" * 64)
 
     final_reply: str = ""
@@ -57,7 +61,7 @@ def run_turn(user_text: str, config: dict) -> str:
                     if isinstance(msg, AIMessage):
                         for tc in getattr(msg, "tool_calls", []):
                             print(f"\n  [TOOL CALL] {tc['name']}")
-                            print(textwrap.indent(json.dumps(tc.get("args", {}), indent=2), "    "))
+                            print(textwrap.indent(json.dumps(sanitize_log_payload(tc.get("args", {})), indent=2), "    "))
                         if not getattr(msg, "tool_calls", []):
                             final_reply = msg.content
 

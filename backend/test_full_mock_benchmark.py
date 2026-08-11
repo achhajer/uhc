@@ -10,6 +10,7 @@ import uuid
 from fastapi import BackgroundTasks
 from main import MessageRequest, agent_message
 from logger import ANALYTICS_LOG_PATH, APP_LOG_PATH, get_session_log_path
+from privacy import redact_sensitive_user_text
 
 def run_full_benchmark():
     session_id = f"benchmark-full-{uuid.uuid4().hex[:8]}"
@@ -32,7 +33,8 @@ def run_full_benchmark():
 
     for label, prompt in turns_data:
         print(f"\n>>> Executing {label}...")
-        print(f"    User Prompt: '{prompt}'")
+        safe_prompt = redact_sensitive_user_text(prompt)
+        print(f"    User Prompt: '{safe_prompt}'")
         
         t0 = time.perf_counter()
         req = MessageRequest(session_id=session_id, text=prompt)
@@ -65,7 +67,7 @@ def run_full_benchmark():
 
         benchmark_results.append({
             "label": label,
-            "prompt": prompt,
+            "prompt": safe_prompt,
             "reply_summary": resp.reply_text[:120].replace('\n', ' '),
             "card_type": card_type,
             "api_latency_ms": round(tot_duration_ms - bg_duration_ms, 2),
