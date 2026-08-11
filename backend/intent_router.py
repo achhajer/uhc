@@ -79,6 +79,7 @@ def route_intent(text: str, state: AgentSessionState) -> IntentDecision:
             "talk to a person",
             "i need a person",
             "this isn't helping",
+            "this isn t helping",
             "this is not helping",
         ),
     ):
@@ -118,9 +119,16 @@ def route_intent(text: str, state: AgentSessionState) -> IntentDecision:
 
     if _has_any(
         normalized,
-        ("in network", "in-network", "provider", "providers", "doctor", "doctors", "specialist"),
+        (
+            "in network", "in-network", "provider", "providers", "doctor", "doctors",
+            "specialist", "cardiologist", "orthopedic", "orthopaedic", "dermatologist",
+            "neurologist",
+        ),
     ) and _has_any(normalized, ("find", "search", "show", "which", "near", "phoenix", "scottsdale")):
         return _decision("provider_search", 0.95, "provider search phrase")
+
+    if _has_any(normalized, ("book", "schedule an appointment", "make an appointment", "appointment for me")):
+        return _decision("booking_request", 0.95, "booking phrase")
 
     if _has_any(
         normalized,
@@ -139,9 +147,6 @@ def route_intent(text: str, state: AgentSessionState) -> IntentDecision:
     ):
         return _decision("slot_search", 0.94, "slot availability phrase")
 
-    if _has_any(normalized, ("book", "schedule an appointment", "make an appointment", "appointment for me")):
-        return _decision("booking_request", 0.95, "booking phrase")
-
     if _has_any(
         normalized,
         (
@@ -153,6 +158,8 @@ def route_intent(text: str, state: AgentSessionState) -> IntentDecision:
             "pain",
             "hurts",
             "symptom",
+            "migraines",
+            "headaches",
             "what specialist",
         ),
     ):

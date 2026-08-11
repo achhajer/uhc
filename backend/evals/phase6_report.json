@@ -1,0 +1,27 @@
+{
+  "suite": "uhc-phase6-deterministic-evals",
+  "scenario_count": 40,
+  "quota_policy": "No Gemini or Groq requests; deterministic application checks only.",
+  "baseline_note": "Baseline is a reconstructed pre-upgrade contract comparison for behaviors introduced by Phases 1-5, not a new live model run.",
+  "baseline": {
+    "passed": 31,
+    "failed": 9,
+    "pass_rate": 0.775,
+    "total_llm_calls": 40,
+    "total_tool_calls": 11
+  },
+  "upgraded": {
+    "passed": 40,
+    "failed": 0,
+    "pass_rate": 1.0,
+    "total_llm_calls": 0,
+    "total_tool_calls": 11,
+    "observed_avg_latency_ms": 0.135,
+    "observed_p95_latency_ms": 0.276
+  },
+  "interpretation": [
+    "The upgraded deterministic safety and workflow assertions passed all 40 scenarios.",
+    "No model request was needed for this evaluation run.",
+    "The baseline is intentionally labeled reconstructed because no new Gemini call was spent replaying the old path."
+  ]
+}

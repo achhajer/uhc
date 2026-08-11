@@ -195,6 +195,7 @@ class MessageRequest(BaseModel):
     session_id: str   # client-generated session UUID/string
     text: str         # user spoken or typed message
     confirmed: bool = False  # deterministic UI/API confirmation flag
+    client_started_at_ms: int | None = None
 
 
 class ProviderActionRequest(BaseModel):
@@ -827,6 +828,10 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
         auth_stage = routing_state.auth_stage or _auth_stage_for(body.session_id)
         decision = route_intent(body.text, routing_state)
         response_intent: str | None = decision.intent
+        log_analytics_event(
+            event_type="intent_classified",
+            data={"session_id": body.session_id, "intent": decision.intent},
+        )
 
         pre_turn_results: list[dict] = []
         procedure_code: str | None = None
@@ -1003,6 +1008,10 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
                 "llm_ms":        turn_timing["llm_ms"],
                 "tool_ms":       turn_timing["tool_ms"],
                 "total_duration_ms": round(total_duration_ms, 2),
+                "frontend_fetch_latency_ms": (
+                    round(time.time() * 1000 - body.client_started_at_ms, 2)
+                    if body.client_started_at_ms else None
+                ),
             },
         )
 

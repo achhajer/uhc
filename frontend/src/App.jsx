@@ -98,7 +98,7 @@ export default function App() {
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), 90_000);
     try {
-      const data = await sendMessage(sessionId, text, controller.signal);
+      const data = await sendMessage(sessionId, text, controller.signal, Date.now());
       applyResponse(data);
     } catch (requestError) {
       setError(requestError.message || 'The request could not be completed. Please try again.');

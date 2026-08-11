@@ -38,10 +38,10 @@ async function request(path, options = {}) {
   return payload;
 }
 
-export function sendMessage(sessionId, text, signal) {
+export function sendMessage(sessionId, text, signal, clientStartedAtMs = Date.now()) {
   return request('/agent/message', {
     method: 'POST',
-    body: JSON.stringify({ session_id: sessionId, text }),
+    body: JSON.stringify({ session_id: sessionId, text, client_started_at_ms: clientStartedAtMs }),
     signal,
   });
 }
