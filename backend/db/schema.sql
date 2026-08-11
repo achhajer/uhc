@@ -105,6 +105,8 @@ CREATE TABLE IF NOT EXISTS appointment_slots (
 CREATE INDEX IF NOT EXISTS idx_slots_provider_dt
     ON appointment_slots(provider_id, datetime);
 
+-- A confirmed booking is claimed through migration_004's database function.
+
 -- ----------------------------------------------------------------
 -- 8. appointments
 -- ----------------------------------------------------------------

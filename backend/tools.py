@@ -632,6 +632,22 @@ def find_innetwork_providers(specialty: str, city: str) -> list[dict]:
     return list(_cached_find_innetwork_providers(specialty.strip(), city.strip()))
 
 
+@time_tool
+def get_provider(provider_id: int) -> dict:
+    """Return one current provider for deterministic UI selection."""
+    res = (
+        _supabase.table("providers")
+        .select("provider_id, name, specialty, city, address, is_optum, in_network")
+        .eq("provider_id", int(provider_id))
+        .single()
+        .execute()
+    )
+    provider = res.data
+    if not provider:
+        raise ValueError(f"Provider {provider_id} not found.")
+    return provider
+
+
 # ---------------------------------------------------------------------------
 # 6. get_available_slots
 # ---------------------------------------------------------------------------
@@ -674,6 +690,31 @@ def get_available_slots(provider_id: int, date_range_days: int = 7) -> list[dict
     return slots
 
 
+@time_tool
+def get_available_slot(slot_id: int, provider_id: int | None = None) -> dict:
+    """Read one fresh, unbooked slot for a deterministic selection action."""
+    query = (
+        _supabase.table("appointment_slots")
+        .select("slot_id, provider_id, datetime, is_booked")
+        .eq("slot_id", int(slot_id))
+        .eq("is_booked", False)
+    )
+    if provider_id is not None:
+        query = query.eq("provider_id", int(provider_id))
+    result = query.single().execute()
+    slot = result.data
+    if not slot:
+        raise ValueError(f"Slot {slot_id} is not available.")
+    try:
+        dt = datetime.fromisoformat(slot["datetime"].replace("Z", "+00:00"))
+        slot["datetime_display"] = dt.strftime(
+            f"%a %b {dt.day} at {dt.hour % 12 or 12}:%M {'AM' if dt.hour < 12 else 'PM'}"
+        )
+    except Exception:
+        slot["datetime_display"] = slot["datetime"]
+    return slot
+
+
 # ---------------------------------------------------------------------------
 # 7. book_appointment
 # ---------------------------------------------------------------------------
@@ -709,6 +750,40 @@ def book_appointment(
             "Please explicitly confirm the selected appointment before booking."
         )
 
+    # Prefer the database-side transaction from migration_004. It locks the
+    # slot, inserts the appointment, and marks the slot booked atomically. A
+    # conditional-update fallback keeps older prototype deployments usable
+    # until that migration is applied.
+    try:
+        rpc_result = _supabase.rpc(
+            "book_appointment_transaction",
+            {
+                "p_member_id": member_id,
+                "p_provider_id": provider_id,
+                "p_slot_id": slot_id,
+                "p_procedure_code": procedure_code,
+            },
+        ).execute()
+    except Exception as exc:
+        message = str(exc).lower()
+        migration_missing = any(
+            marker in message
+            for marker in (
+                "pgrst202",
+                "could not find the function",
+                "function public.book_appointment_transaction",
+            )
+        )
+        if not migration_missing:
+            raise
+    else:
+        data = rpc_result.data
+        if isinstance(data, list):
+            data = data[0] if data else None
+        if isinstance(data, dict) and data.get("status"):
+            return data
+        raise ValueError("Booking transaction returned no confirmation.")
+
     # --- Guard: verify slot availability atomically-ish ---
     slot_res = (
         _supabase.table("appointment_slots")
@@ -728,24 +803,38 @@ def book_appointment(
             f"not provider {provider_id}."
         )
 
-    # --- Insert appointment ---
-    appt_res = (
-        _supabase.table("appointments")
-        .insert({
-            "member_id":      member_id,
-            "provider_id":    provider_id,
-            "slot_id":        slot_id,
-            "procedure_code": procedure_code,
-            "status":         "scheduled",
-        })
+    # --- Claim the slot with a conditional update for pre-migration deployments ---
+    claim_res = (
+        _supabase.table("appointment_slots")
+        .update({"is_booked": True})
+        .eq("slot_id", slot_id)
+        .eq("is_booked", False)
+        .select("slot_id")
         .execute()
     )
-    appt = appt_res.data[0]
+    if not claim_res.data:
+        raise ValueError(f"Slot {slot_id} is already booked. Please choose another slot.")
 
-    # --- Mark slot as booked ---
-    _supabase.table("appointment_slots").update({"is_booked": True}).eq(
-        "slot_id", slot_id
-    ).execute()
+    # --- Insert appointment ---
+    try:
+        appt_res = (
+            _supabase.table("appointments")
+            .insert({
+                "member_id":      member_id,
+                "provider_id":    provider_id,
+                "slot_id":        slot_id,
+                "procedure_code": procedure_code,
+                "status":         "scheduled",
+            })
+            .execute()
+        )
+    except Exception:
+        # Do not leave an unbookable slot behind if the legacy insert fails.
+        _supabase.table("appointment_slots").update({"is_booked": False}).eq(
+            "slot_id", slot_id
+        ).execute()
+        raise
+    appt = appt_res.data[0]
 
     # --- Fetch confirmation details ---
     provider_res = (

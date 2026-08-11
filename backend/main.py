@@ -35,6 +35,7 @@ import os
 import json
 import time
 import logging
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any
 
@@ -44,8 +45,9 @@ try:
 except ImportError:
     pass
 
-from fastapi import FastAPI, HTTPException, BackgroundTasks
-from fastapi.responses import StreamingResponse
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Request
+from fastapi.responses import StreamingResponse, JSONResponse
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
@@ -73,6 +75,7 @@ from booking_guard import (
     BookingStateError,
     confirm_pending_booking,
     execute_confirmed_booking,
+    clear_pending_booking,
     get_pending_booking,
     is_first_slot_selection_request,
     is_explicit_booking_confirmation,
@@ -87,9 +90,13 @@ from privacy import (
 from safety import EMERGENCY_REPLY, detect_emergency
 from tools import (
     book_appointment as _book_appointment,
+    get_available_slot as _get_available_slot,
+    get_available_slots as _get_available_slots,
+    get_provider as _get_provider,
     resolve_procedure_alias as _resolve_procedure_alias,
 )
 from procedure_resolver import describe_procedure_code
+from errors import error_from_http_detail, error_payload
 from intent_router import IntentDecision, current_step_for_intent, route_intent
 from session_state import (
     AgentSessionState,
@@ -99,6 +106,7 @@ from session_state import (
     load_session_state,
     save_session_state,
     state_to_dict,
+    clear_pending_booking as clear_pending_booking_state,
 )
 
 # ---------------------------------------------------------------------------
@@ -136,13 +144,44 @@ app = FastAPI(
     version="0.2.0",
 )
 
+
+@app.exception_handler(HTTPException)
+async def http_exception_handler(_request: Request, exc: HTTPException):
+    code, message = error_from_http_detail(exc.detail, exc.status_code)
+    return JSONResponse(status_code=exc.status_code, content=error_payload(code, message))
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(_request: Request, _exc: RequestValidationError):
+    return JSONResponse(
+        status_code=422,
+        content=error_payload("VALIDATION_ERROR", "Please check the request and try again."),
+    )
+
+
+@app.exception_handler(Exception)
+async def unexpected_exception_handler(_request: Request, exc: Exception):
+    log.exception("Unhandled application error: %s", exc)
+    return JSONResponse(
+        status_code=500,
+        content=error_payload("DATABASE_ERROR", "I could not complete that request. Please try again."),
+    )
+
+
+_default_allowed_origins = [
+    "http://localhost:5173",
+    "http://localhost:3000",
+    "http://127.0.0.1:5173",
+]
+_allowed_origins = [
+    origin.strip()
+    for origin in os.environ.get("ALLOWED_ORIGINS", "").split(",")
+    if origin.strip()
+] or _default_allowed_origins
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",   # Vite dev server
-        "http://localhost:3000",   # fallback
-        "http://127.0.0.1:5173",
-    ],
+    allow_origins=_allowed_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -156,6 +195,20 @@ class MessageRequest(BaseModel):
     session_id: str   # client-generated session UUID/string
     text: str         # user spoken or typed message
     confirmed: bool = False  # deterministic UI/API confirmation flag
+
+
+class ProviderActionRequest(BaseModel):
+    session_id: str
+    provider_id: int
+
+
+class SlotActionRequest(BaseModel):
+    session_id: str
+    slot_id: int
+
+
+class BookingActionRequest(BaseModel):
+    session_id: str
 
 
 class MessageResponse(BaseModel):
@@ -257,6 +310,14 @@ def _public_session_state(state: AgentSessionState) -> dict[str, Any]:
         "current_intent": state.current_intent,
         "pending_booking": state.pending_booking,
         "pending_booking_confirmed": state.pending_booking_confirmed,
+        "procedure_code": state.procedure_code,
+        "specialty": state.specialty,
+        "city": state.city,
+        "selected_provider_id": state.selected_provider_id,
+        "selected_provider_name": state.selected_provider_name,
+        "selected_slot_id": state.selected_slot_id,
+        "selected_slot_datetime": state.selected_slot_datetime,
+        "coverage_checked": state.coverage_checked,
     }
 
 
@@ -277,7 +338,9 @@ def _ui_actions_for(state: AgentSessionState) -> list[dict[str, str]]:
     if state.current_step == "choose_provider":
         return [{"type": "check_slots", "label": "See available times"}]
     if state.current_step == "pick_time":
-        return [{"type": "confirm_booking", "label": "Confirm appointment"}]
+        if state.selected_slot_id is not None:
+            return [{"type": "confirm_booking", "label": "Confirm appointment"}]
+        return []
     if state.current_step == "understand_need":
         return [{"type": "check_coverage", "label": "Check coverage"}]
     return []
@@ -348,6 +411,20 @@ def _auth_stage_for(session_id: str) -> str:
     if session_id in _session_member_id:
         return "complete"
     return _auth_stage.get(session_id, "awaiting_ssn")
+
+
+@contextmanager
+def _action_context(session_id: str):
+    """Give deterministic UI actions the same safe logging context as messages."""
+    session_token = active_session_id.set(session_id)
+    tools_token = current_turn_tools.set([])
+    turn_token = current_turn_id.set(new_turn_id())
+    try:
+        yield current_turn_id.get()
+    finally:
+        active_session_id.reset(session_token)
+        current_turn_tools.reset(tools_token)
+        current_turn_id.reset(turn_token)
 
 
 def _update_auth_stage(
@@ -1100,3 +1177,292 @@ def agent_stream(body: MessageRequest):
         yield from events
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+
+# ---------------------------------------------------------------------------
+# Deterministic booking UX actions
+# ---------------------------------------------------------------------------
+
+def _require_action_state(session_id: str) -> tuple[int, AgentSessionState]:
+    if not session_id.strip():
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "VALIDATION_ERROR", "message": "session_id must not be empty"},
+        )
+    db_pk = _get_or_create_db_session(session_id)
+    state = _ensure_session_state(session_id, db_pk)
+    if not state.authenticated or state.member_id is None:
+        raise HTTPException(
+            status_code=401,
+            detail={
+                "code": "AUTH_REQUIRED",
+                "message": "Please verify your membership before continuing.",
+            },
+        )
+    return db_pk, state
+
+
+def _persist_action_state(db_pk: int, state: AgentSessionState) -> AgentSessionState:
+    saved = save_session_state(state)
+    _persist_session_state(db_pk, saved)
+    return saved
+
+
+@app.post("/agent/action/select-provider", response_model=MessageResponse)
+def select_provider_action(body: ProviderActionRequest):
+    """Select a provider card and return fresh appointment slots without an LLM."""
+    with _action_context(body.session_id) as turn_id:
+        db_pk, state = _require_action_state(body.session_id)
+        try:
+            provider = _get_provider(body.provider_id)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "PROVIDER_NOT_FOUND", "message": "That provider is no longer available."},
+            ) from exc
+
+        if not provider.get("in_network", False):
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "PROVIDER_NOT_FOUND",
+                    "message": "Please choose an in-network provider for this booking flow.",
+                },
+            )
+
+        try:
+            slots = _get_available_slots(body.provider_id)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "DATABASE_ERROR", "message": "I could not load appointment times."},
+            ) from exc
+        if not slots:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "NO_SLOTS_AVAILABLE", "message": "There are no current appointment times for that provider."},
+            )
+
+        existing_pending = get_pending_booking(body.session_id)
+        if existing_pending:
+            clear_pending_booking(body.session_id)
+
+        updated = state.model_copy(update={
+            "selected_provider_id": provider["provider_id"],
+            "selected_provider_name": provider["name"],
+            "selected_slot_id": None,
+            "selected_slot_datetime": None,
+            "pending_booking": False,
+            "pending_booking_confirmed": False,
+            "current_intent": "slot_search",
+            "current_step": "pick_time",
+            "last_tool_name": "get_available_slots",
+        })
+        updated = _persist_action_state(db_pk, updated)
+
+        log_analytics_event(
+            event_type="provider_selected",
+            data={"session_id": body.session_id, "provider_id": provider["provider_id"]},
+        )
+        log_analytics_event(
+            event_type="slot_search_completed",
+            data={"session_id": body.session_id, "provider_id": provider["provider_id"], "slot_count": len(slots)},
+        )
+
+        return MessageResponse(
+            reply_text=f"I selected {provider['name']}. Choose an available appointment time.",
+            structured_data={
+                "type": "get_available_slots",
+                "data": slots,
+                "provider": provider,
+            },
+            turn_id=turn_id,
+            intent="slot_search",
+            session_state=_public_session_state(updated),
+            ui_actions=[],
+        )
+
+
+@app.post("/agent/action/select-slot", response_model=MessageResponse)
+def select_slot_action(body: SlotActionRequest):
+    """Select a fresh slot and create a pending, unconfirmed booking."""
+    with _action_context(body.session_id) as turn_id:
+        db_pk, state = _require_action_state(body.session_id)
+        provider_id = state.selected_provider_id
+        if provider_id is None:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "INVALID_ACTION", "message": "Please select a provider before choosing a time."},
+            )
+
+        try:
+            slot = _get_available_slot(body.slot_id, provider_id=provider_id)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "SLOT_ALREADY_BOOKED", "message": "That appointment time is no longer available."},
+            ) from exc
+
+        procedure_code = state.procedure_code or "CPT-99213"
+        pending = register_pending_booking(
+            session_id=body.session_id,
+            member_id=state.member_id,
+            provider_id=provider_id,
+            slot_id=body.slot_id,
+            procedure_code=procedure_code,
+            provider_name=state.selected_provider_name,
+            slot_datetime=slot.get("datetime"),
+        )
+        if not pending:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "INVALID_ACTION", "message": "Please choose a different appointment time."},
+            )
+
+        updated = state.model_copy(update={
+            "selected_slot_id": body.slot_id,
+            "selected_slot_datetime": slot.get("datetime"),
+            "procedure_code": procedure_code,
+            "pending_booking": True,
+            "pending_booking_confirmed": False,
+            "current_intent": "booking_request",
+            "current_step": "confirm",
+            "last_tool_name": "select_slot",
+        })
+        updated = _persist_action_state(db_pk, updated)
+        pending_data = pending.as_dict()
+
+        log_analytics_event(
+            event_type="slot_selected",
+            data={"session_id": body.session_id, "slot_id": body.slot_id, "provider_id": provider_id},
+        )
+        log_analytics_event(
+            event_type="booking_confirmation_requested",
+            data={"session_id": body.session_id, "provider_id": provider_id, "slot_id": body.slot_id},
+        )
+
+        return MessageResponse(
+            reply_text=(
+                f"I have {state.selected_provider_name or 'the selected provider'} at "
+                f"{slot.get('datetime_display', slot.get('datetime'))} ready to confirm. "
+                "Would you like me to book it?"
+            ),
+            structured_data={
+                "type": "book_appointment",
+                "data": {
+                    "status": "confirmation_required",
+                    "booked": False,
+                    "pending_booking": pending_data,
+                },
+            },
+            turn_id=turn_id,
+            intent="booking_request",
+            session_state=_public_session_state(updated),
+            ui_actions=[
+                {"type": "confirm_booking", "label": "Confirm appointment"},
+                {"type": "change_time", "label": "Choose another time"},
+                {"type": "cancel_booking", "label": "Cancel"},
+            ],
+        )
+
+
+@app.post("/agent/action/confirm-booking", response_model=MessageResponse)
+def confirm_booking_action(body: BookingActionRequest):
+    """Confirm and execute exactly the pending booking, without LLM interpretation."""
+    with _action_context(body.session_id) as turn_id:
+        db_pk, state = _require_action_state(body.session_id)
+        pending = get_pending_booking(body.session_id)
+        if not pending:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "BOOKING_CONFIRMATION_REQUIRED", "message": "Please select an appointment first."},
+            )
+        try:
+            confirm_pending_booking(body.session_id)
+            booking_result = execute_confirmed_booking(body.session_id, _book_appointment)
+        except BookingConfirmationRequired as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "BOOKING_CONFIRMATION_REQUIRED", "message": str(exc)},
+            ) from exc
+        except BookingStateError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "SLOT_ALREADY_BOOKED", "message": str(exc)},
+            ) from exc
+        except ValueError as exc:
+            message = str(exc)
+            code = "SLOT_ALREADY_BOOKED" if "booked" in message.lower() else "DATABASE_ERROR"
+            raise HTTPException(status_code=409 if code == "SLOT_ALREADY_BOOKED" else 503,
+                                detail={"code": code, "message": "That appointment time is no longer available." if code == "SLOT_ALREADY_BOOKED" else "I could not complete the booking."}) from exc
+
+        tool_results = [{
+            "tool": "book_appointment",
+            "args": {
+                "member_id": pending.member_id,
+                "provider_id": pending.provider_id,
+                "slot_id": pending.slot_id,
+                "procedure_code": pending.procedure_code,
+            },
+            "result": booking_result,
+        }]
+        updated = _sync_state_after_turn(
+            db_pk,
+            state,
+            IntentDecision("booking_confirmation", 1.0, reason="deterministic UI confirmation"),
+            "Confirm appointment",
+            tool_results,
+        )
+        log_analytics_event(event_type="booking_confirmation_accepted", data={"session_id": body.session_id})
+        log_analytics_event(event_type="booking_completed", data={"session_id": body.session_id})
+
+        details = booking_result.get("confirmation_details") or {}
+        return MessageResponse(
+            reply_text=(
+                f"Your appointment is confirmed with {details.get('provider_name', 'the selected provider')} "
+                f"for {details.get('datetime', 'the selected time')}. Confirmation number {booking_result.get('appointment_id')}."
+            ),
+            structured_data={"type": "book_appointment", "data": booking_result},
+            turn_id=turn_id,
+            intent="booking_confirmation",
+            session_state=_public_session_state(updated),
+            ui_actions=[{"type": "done", "label": "Done"}],
+        )
+
+
+@app.post("/agent/action/change-time", response_model=MessageResponse)
+def change_time_action(body: BookingActionRequest):
+    """Clear the pending slot while retaining the selected provider."""
+    with _action_context(body.session_id) as turn_id:
+        db_pk, state = _require_action_state(body.session_id)
+        clear_pending_booking(body.session_id)
+        updated = clear_pending_booking_state(body.session_id)
+        updated = _persist_action_state(db_pk, updated)
+        log_analytics_event(event_type="booking_change_requested", data={"session_id": body.session_id})
+        return MessageResponse(
+            reply_text="The pending time was cleared. Choose another available appointment time.",
+            structured_data=None,
+            turn_id=turn_id,
+            intent="booking_change",
+            session_state=_public_session_state(updated),
+            ui_actions=[],
+        )
+
+
+@app.post("/agent/action/cancel-booking", response_model=MessageResponse)
+def cancel_booking_action(body: BookingActionRequest):
+    """Cancel a pending selection without touching appointment records."""
+    with _action_context(body.session_id) as turn_id:
+        db_pk, state = _require_action_state(body.session_id)
+        clear_pending_booking(body.session_id)
+        updated = clear_pending_booking_state(body.session_id)
+        updated = _persist_action_state(db_pk, updated)
+        log_analytics_event(event_type="booking_cancelled", data={"session_id": body.session_id})
+        return MessageResponse(
+            reply_text="The pending appointment was cancelled. No appointment was booked.",
+            structured_data=None,
+            turn_id=turn_id,
+            intent="booking_change",
+            session_state=_public_session_state(updated),
+            ui_actions=[],
+        )

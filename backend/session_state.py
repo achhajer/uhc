@@ -123,6 +123,18 @@ def clear_session_state(session_id: str) -> None:
         _state_cache.pop(session_id, None)
 
 
+def clear_pending_booking(session_id: str) -> AgentSessionState:
+    """Clear only pending appointment selection while keeping authentication."""
+    current = get_session_state(session_id)
+    return save_session_state(current.model_copy(update={
+        "pending_booking": False,
+        "pending_booking_confirmed": False,
+        "selected_slot_id": None,
+        "selected_slot_datetime": None,
+        "current_step": "pick_time" if current.authenticated else "verify",
+    }))
+
+
 def reset_session_states_for_tests() -> None:
     with _state_lock:
         _state_cache.clear()
