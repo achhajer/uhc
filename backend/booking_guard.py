@@ -34,10 +34,9 @@ class PendingBooking:
     pending_booking: bool = True
     pending_booking_confirmed: bool = False
 
-    def as_dict(self) -> dict[str, Any]:
-        return {
-            "session_id": self.session_id,
-            "member_id": self.member_id,
+    def as_dict(self, include_internal: bool = False) -> dict[str, Any]:
+        """Return public booking details without session/member internals."""
+        payload = {
             "provider_id": self.provider_id,
             "slot_id": self.slot_id,
             "procedure_code": self.procedure_code,
@@ -46,6 +45,9 @@ class PendingBooking:
             "pending_booking": self.pending_booking,
             "pending_booking_confirmed": self.pending_booking_confirmed,
         }
+        if include_internal:
+            payload.update({"session_id": self.session_id, "member_id": self.member_id})
+        return payload
 
 
 _pending_bookings: dict[str, PendingBooking] = {}
@@ -171,7 +173,7 @@ def confirm_pending_booking(session_id: str | None) -> PendingBooking:
             "Please select an appointment before confirming a booking."
         )
     confirmed = PendingBooking(
-        **{**pending.as_dict(), "pending_booking_confirmed": True}
+        **{**pending.as_dict(include_internal=True), "pending_booking_confirmed": True}
     )
     with _pending_lock:
         _pending_bookings[session_id] = confirmed

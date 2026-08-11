@@ -71,7 +71,16 @@ def route_intent(text: str, state: AgentSessionState) -> IntentDecision:
 
     if _has_any(
         normalized,
-        ("representative", "live agent", "human", "talk to someone", "talk to a person"),
+        (
+            "representative",
+            "live agent",
+            "human",
+            "talk to someone",
+            "talk to a person",
+            "i need a person",
+            "this isn't helping",
+            "this is not helping",
+        ),
     ):
         return _decision("live_agent", 0.99, "human handoff phrase")
 

@@ -326,10 +326,13 @@ def _ui_actions_for(state: AgentSessionState) -> list[dict[str, str]]:
     if not state.authenticated:
         return []
     if state.pending_booking:
-        return [
+        actions = [
             {"type": "confirm_booking", "label": "Confirm appointment"},
             {"type": "change_time", "label": "Choose another time"},
         ]
+        if not state.coverage_checked:
+            actions.insert(0, {"type": "check_coverage", "label": "Check coverage first"})
+        return actions
     if state.current_step == "coverage":
         return [
             {"type": "check_cost", "label": "Estimate my cost"},
@@ -506,6 +509,9 @@ def _pick_structured_data(tool_results: list[dict]) -> dict | None:
             result = tr.get("result") or {}
             if isinstance(result, dict) and result.get("ambiguous"):
                 return {"type": "procedure_clarification", "data": result}
+        if tr.get("tool") == "live_agent":
+            result = tr.get("result") or {}
+            return {"type": "live_agent", "data": result}
 
     # 1. Check if authenticate_member succeeded this turn
     for tr in tool_results:
@@ -825,6 +831,13 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
         pre_turn_results: list[dict] = []
         procedure_code: str | None = None
         direct_clarification = False
+        direct_handoff = decision.intent == "live_agent"
+        if direct_handoff:
+            pre_turn_results.append({
+                "tool": "live_agent",
+                "args": {},
+                "result": {"type": "live_agent", "status": "mock_handoff"},
+            })
         if routing_state.authenticated and decision.intent in {
             "coverage_check",
             "cost_estimate",
@@ -863,6 +876,14 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
                 )
             else:
                 reply_text = "Which specific procedure would you like me to check?"
+            tool_results = pre_turn_results
+            turn_timing = {"llm_ms": 0.0, "tool_ms": 0.0}
+            agent_turn_ms = 0.0
+        elif direct_handoff:
+            reply_text = (
+                "I can connect you with a representative. This prototype does not "
+                "transfer calls yet, but your conversation context is ready for handoff."
+            )
             tool_results = pre_turn_results
             turn_timing = {"llm_ms": 0.0, "tool_ms": 0.0}
             agent_turn_ms = 0.0
@@ -1052,6 +1073,7 @@ def agent_stream(body: MessageRequest):
                     "pending_booking_confirmed": False,
                 },
                 "ui_actions": [],
+                "safety_flags": ["emergency_detected"],
             }
         else:
             # Keep stream session setup consistent with /agent/message.
@@ -1070,6 +1092,13 @@ def agent_stream(body: MessageRequest):
             pre_turn_results: list[dict] = []
             procedure_code: str | None = None
             direct_clarification = False
+            direct_handoff = decision.intent == "live_agent"
+            if direct_handoff:
+                pre_turn_results.append({
+                    "tool": "live_agent",
+                    "args": {},
+                    "result": {"type": "live_agent", "status": "mock_handoff"},
+                })
             if routing_state.authenticated and decision.intent in {
                 "coverage_check",
                 "cost_estimate",
@@ -1094,6 +1123,13 @@ def agent_stream(body: MessageRequest):
                     )
                 else:
                     reply_text = "Which specific procedure would you like me to check?"
+                tool_results = pre_turn_results
+                structured_data = _pick_structured_data(tool_results)
+            elif direct_handoff:
+                reply_text = (
+                    "I can connect you with a representative. This prototype does not "
+                    "transfer calls yet, but your conversation context is ready for handoff."
+                )
                 tool_results = pre_turn_results
                 structured_data = _pick_structured_data(tool_results)
             elif pending and (
@@ -1157,6 +1193,7 @@ def agent_stream(body: MessageRequest):
                 "intent": decision.intent,
                 "session_state": _public_session_state(state),
                 "ui_actions": _ui_actions_for(state),
+                "safety_flags": [],
             }
     finally:
         active_session_id.reset(t_sess_token)
@@ -1345,7 +1382,12 @@ def select_slot_action(body: SlotActionRequest):
             reply_text=(
                 f"I have {state.selected_provider_name or 'the selected provider'} at "
                 f"{slot.get('datetime_display', slot.get('datetime'))} ready to confirm. "
-                "Would you like me to book it?"
+                + (
+                    "Before I book, would you like me to check what your plan covers for this visit? "
+                    "You can also confirm the booking now."
+                    if not state.coverage_checked
+                    else "Would you like me to book it?"
+                )
             ),
             structured_data={
                 "type": "book_appointment",

@@ -105,6 +105,22 @@ plans_data = [
         "specialist_copay": 30.00,
         "pcp_copay": 15.00,
     },
+    {
+        "plan_name": "UHC Essential HMO",
+        "deductible_total": 1500.00,
+        "oop_max": 4500.00,
+        "default_coinsurance_pct": 15.00,
+        "specialist_copay": 40.00,
+        "pcp_copay": 20.00,
+    },
+    {
+        "plan_name": "UHC Choice Plus Platinum",
+        "deductible_total": 500.00,
+        "oop_max": 2500.00,
+        "default_coinsurance_pct": 5.00,
+        "specialist_copay": 20.00,
+        "pcp_copay": 10.00,
+    },
 ]
 
 print("\nSeeding plans …")
@@ -117,9 +133,11 @@ plan_id_by_name = {p["plan_name"]: p["plan_id"] for p in inserted_plans}
 bronze_id = plan_id_by_name["UHC Choice Plus Bronze"]
 silver_id = plan_id_by_name["UHC Choice Plus Silver"]
 gold_id   = plan_id_by_name["UHC Navigate Gold"]
+essential_id = plan_id_by_name["UHC Essential HMO"]
+platinum_id = plan_id_by_name["UHC Choice Plus Platinum"]
 
 # ---------------------------------------------------------------------------
-# 2. members  (5 members, covering all 3 plans with random SSN & birth year)
+# 2. members  (10 members, covering all 5 plans and several cities)
 # ---------------------------------------------------------------------------
 members_data = [
     {
@@ -171,6 +189,56 @@ members_data = [
         "preferred_city": "Scottsdale",
         "last4_ssn": "3456",
         "birth_year": 1990,
+    },
+    {
+        "name": "Frank Rivera",
+        "email": "frank.rivera@example.com",
+        "plan_id": gold_id,
+        "deductible_met": 450.00,
+        "oop_met": 600.00,
+        "preferred_city": "Tempe",
+        "last4_ssn": "7788",
+        "birth_year": 1972,
+    },
+    {
+        "name": "Grace Wilson",
+        "email": "grace.wilson@example.com",
+        "plan_id": essential_id,
+        "deductible_met": 300.00,
+        "oop_met": 300.00,
+        "preferred_city": "Phoenix",
+        "last4_ssn": "2468",
+        "birth_year": 1987,
+    },
+    {
+        "name": "Henry Patel",
+        "email": "henry.patel@example.com",
+        "plan_id": platinum_id,
+        "deductible_met": 500.00,
+        "oop_met": 900.00,
+        "preferred_city": "Scottsdale",
+        "last4_ssn": "1357",
+        "birth_year": 1968,
+    },
+    {
+        "name": "Ivy Thompson",
+        "email": "ivy.thompson@example.com",
+        "plan_id": silver_id,
+        "deductible_met": 1200.00,
+        "oop_met": 1600.00,
+        "preferred_city": "Mesa",
+        "last4_ssn": "8642",
+        "birth_year": 1994,
+    },
+    {
+        "name": "Jon Bell",
+        "email": "jon.bell@example.com",
+        "plan_id": bronze_id,
+        "deductible_met": 1000.00,
+        "oop_met": 1200.00,
+        "preferred_city": "Chandler",
+        "last4_ssn": "9753",
+        "birth_year": 1979,
     },
 ]
 
@@ -364,6 +432,35 @@ providers_data = [
         "is_optum": False,
         "in_network": False,
     },
+    # --- Ophthalmology ---
+    {"name": "Dr. Nina Shah", "specialty": "Ophthalmology", "city": "Phoenix", "address": "2100 E Camelback Rd Ste 120, Phoenix, AZ 85016", "is_optum": True, "in_network": True},
+    {"name": "Dr. Peter Owens", "specialty": "Ophthalmology", "city": "Scottsdale", "address": "8900 E Raintree Dr Ste 140, Scottsdale, AZ 85260", "is_optum": False, "in_network": True},
+    {"name": "Dr. Leila Morgan", "specialty": "Ophthalmology", "city": "Tempe", "address": "620 S Mill Ave Ste 210, Tempe, AZ 85281", "is_optum": True, "in_network": True},
+    # --- Rheumatology ---
+    {"name": "Dr. Aaron Fields", "specialty": "Rheumatology", "city": "Phoenix", "address": "3500 N Central Ave Ste 900, Phoenix, AZ 85012", "is_optum": True, "in_network": True},
+    {"name": "Dr. Maya Desai", "specialty": "Rheumatology", "city": "Scottsdale", "address": "7300 E Camelback Rd Ste 205, Scottsdale, AZ 85251", "is_optum": False, "in_network": True},
+    {"name": "Dr. Luis Ortega", "specialty": "Rheumatology", "city": "Mesa", "address": "1425 S Greenfield Rd Ste 101, Mesa, AZ 85206", "is_optum": True, "in_network": True},
+    # --- Gastroenterology ---
+    {"name": "Dr. Chloe Martin", "specialty": "Gastroenterology", "city": "Phoenix", "address": "4001 N 3rd St Ste 300, Phoenix, AZ 85012", "is_optum": True, "in_network": True},
+    {"name": "Dr. Daniel Brooks", "specialty": "Gastroenterology", "city": "Scottsdale", "address": "10101 N 92nd St Ste 210, Scottsdale, AZ 85258", "is_optum": False, "in_network": True},
+    {"name": "Dr. Hannah Lee", "specialty": "Gastroenterology", "city": "Chandler", "address": "595 S Dobson Rd Ste 12, Chandler, AZ 85224", "is_optum": True, "in_network": True},
+    # --- ENT ---
+    {"name": "Dr. Omar Reed", "specialty": "ENT", "city": "Phoenix", "address": "2400 E Missouri Ave Ste 100, Phoenix, AZ 85016", "is_optum": True, "in_network": True},
+    {"name": "Dr. Julia Nguyen", "specialty": "ENT", "city": "Tempe", "address": "1818 E Southern Ave Ste 6, Tempe, AZ 85282", "is_optum": False, "in_network": True},
+    {"name": "Dr. Eric Stone", "specialty": "ENT", "city": "Mesa", "address": "655 E Southern Ave Ste 102, Mesa, AZ 85204", "is_optum": True, "in_network": True},
+    # --- Pulmonology ---
+    {"name": "Dr. Sofia Alvarez", "specialty": "Pulmonology", "city": "Phoenix", "address": "1300 N 12th St Ste 605, Phoenix, AZ 85006", "is_optum": True, "in_network": True},
+    {"name": "Dr. Marcus Webb", "specialty": "Pulmonology", "city": "Scottsdale", "address": "9500 E Ironwood Sq Ste 110, Scottsdale, AZ 85258", "is_optum": False, "in_network": True},
+    {"name": "Dr. Keisha Grant", "specialty": "Pulmonology", "city": "Chandler", "address": "312 N Alma School Rd Ste 8, Chandler, AZ 85224", "is_optum": True, "in_network": True},
+    # --- Additional General Practice / Cardiology / Dermatology ---
+    {"name": "Dr. Ethan Cole", "specialty": "General Practice", "city": "Mesa", "address": "1450 S Country Club Dr, Mesa, AZ 85210", "is_optum": True, "in_network": True},
+    {"name": "Dr. Vivian Ross", "specialty": "General Practice", "city": "Chandler", "address": "950 E Riggs Rd Ste 4, Chandler, AZ 85249", "is_optum": False, "in_network": True},
+    {"name": "Dr. Noah Kim", "specialty": "Cardiology", "city": "Mesa", "address": "1020 E Southern Ave Ste 201, Mesa, AZ 85204", "is_optum": True, "in_network": True},
+    {"name": "Dr. Lillian Price", "specialty": "Cardiology", "city": "Chandler", "address": "1900 W Frye Rd Ste 2, Chandler, AZ 85224", "is_optum": False, "in_network": True},
+    {"name": "Dr. Samuel Ortiz", "specialty": "Dermatology", "city": "Scottsdale", "address": "7400 E McDonald Dr Ste 101, Scottsdale, AZ 85250", "is_optum": True, "in_network": True},
+    {"name": "Dr. Eva James", "specialty": "Dermatology", "city": "Mesa", "address": "1830 S Alma School Rd Ste 101, Mesa, AZ 85210", "is_optum": False, "in_network": True},
+    {"name": "Dr. Ryan Wu", "specialty": "Neurology", "city": "Phoenix", "address": "2525 E Arizona Biltmore Cir Ste 130, Phoenix, AZ 85016", "is_optum": True, "in_network": True},
+    {"name": "Dr. Aisha Ford", "specialty": "Neurology", "city": "Mesa", "address": "1440 S Country Club Dr Ste 12, Mesa, AZ 85210", "is_optum": False, "in_network": True},
 ]
 
 print("\nSeeding providers …")
@@ -436,6 +533,16 @@ procedures_data = [
         "category": "Screening",
         "requires_preauth": False,
     },
+    {"procedure_code": "CPT-99215", "description": "Established-patient office visit, very high complexity", "category": "Office Visit", "requires_preauth": False},
+    {"procedure_code": "CPT-92004", "description": "Comprehensive new-patient eye examination", "category": "Vision", "requires_preauth": False},
+    {"procedure_code": "CPT-20610", "description": "Large joint injection or aspiration", "category": "Procedure", "requires_preauth": False},
+    {"procedure_code": "CPT-29881", "description": "Knee arthroscopy with meniscus repair", "category": "Surgery", "requires_preauth": True},
+    {"procedure_code": "CPT-43239", "description": "Upper gastrointestinal endoscopy with biopsy", "category": "Procedure", "requires_preauth": True},
+    {"procedure_code": "CPT-45378", "description": "Diagnostic colonoscopy", "category": "Procedure", "requires_preauth": True},
+    {"procedure_code": "CPT-31575", "description": "Diagnostic laryngoscopy", "category": "ENT", "requires_preauth": False},
+    {"procedure_code": "CPT-94010", "description": "Pulmonary function testing", "category": "Diagnostic", "requires_preauth": False},
+    {"procedure_code": "CPT-71046", "description": "Two-view chest radiograph", "category": "Imaging", "requires_preauth": False},
+    {"procedure_code": "CPT-74177", "description": "CT abdomen and pelvis with contrast", "category": "Imaging", "requires_preauth": True},
 ]
 
 print("\nSeeding procedures …")
@@ -528,7 +635,7 @@ slot_hours = [9, 10, 11, 13, 14, 15, 16]  # skip noon lunch
 
 slot_rows = []
 for provider in inserted_providers:
-    for day_offset in range(7):
+    for day_offset in range(14):
         day = start_date + timedelta(days=day_offset)
         # Skip weekends
         if day.weekday() >= 5:
@@ -572,11 +679,10 @@ print("  appointments            0 rows  (empty — booked at runtime)")
 print("  conversation_sessions   0 rows  (empty — created at runtime)")
 print("=" * 52 + "\n")
 
-# SECURITY WARNING: This print statement outputs mock member authentication credentials for local testing.
-# This print statement MUST NEVER be executed against a real, production, or non-mock database.
+# Do not print authentication values. Seed output is often captured by CI logs.
 print("=" * 64)
-print("  MEMBER AUTH CREDENTIALS (MOCK DATA FOR VOICE CONVERSATION TESTING)")
+print("  MEMBER RECORDS READY (AUTH VALUES OMITTED)")
 print("=" * 64)
 for m in inserted_members:
-    print(f"  member_id={m['member_id']} | name={m['name']:<15} | last4_ssn={m['last4_ssn']} | birth_year={m['birth_year']}")
+    print(f"  member_id={m['member_id']} | name={m['name']:<15}")
 print("=" * 64 + "\n")

@@ -331,7 +331,7 @@ if gemini_key and ChatGoogleGenerativeAI:
 groq_llm = None
 if os.environ.get("GROQ_API_KEY") and ChatGroq:
     groq_llm = ChatGroq(
-        model="openai/gpt-oss-20b",
+        model=os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b"),
         temperature=0,
         max_tokens=150,   # P0.5: match Gemini cap
         reasoning_effort="low",
@@ -340,19 +340,23 @@ if os.environ.get("GROQ_API_KEY") and ChatGroq:
     )
 
 # --- Active LLM Selection ---
-# To force a single provider, uncomment one of these lines:
-# _llm = groq_llm
-_llm = gemini_llm
-
-if groq_llm and gemini_llm:
-    # Primary: Groq (openai/gpt-oss-20b), Fallback: Gemini (gemini-3.5-flash-lite)
-    _llm = groq_llm.with_fallbacks([gemini_llm])
-elif groq_llm:
+# Deterministic routes and UI actions avoid the model when a model is not
+# needed. For conversational turns, provider choice remains environment based.
+llm_provider = os.environ.get("LLM_PROVIDER", "auto").strip().lower()
+if llm_provider == "groq":
     _llm = groq_llm
-elif gemini_llm:
+elif llm_provider == "gemini":
     _llm = gemini_llm
+elif llm_provider == "auto":
+    if groq_llm and gemini_llm:
+        _llm = groq_llm.with_fallbacks([gemini_llm])
+    else:
+        _llm = groq_llm or gemini_llm
 else:
-    raise RuntimeError("No valid LLM API Key found! Set GEMINI_API_KEY or GROQ_API_KEY in backend/.env")
+    raise RuntimeError("LLM_PROVIDER must be auto, groq, or gemini")
+
+if _llm is None:
+    raise RuntimeError("No valid LLM API Key found for the configured provider")
 
 AGENT_TOOLS = [
     authenticate_member,

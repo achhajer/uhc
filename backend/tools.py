@@ -531,11 +531,15 @@ def estimate_cost(
     if not coverage["is_covered"]:
         return {
             "estimated_total_cost":        estimated_total_cost,
+            "deductible_remaining_before": profile["deductible_remaining"],
             "deductible_applied":           0.0,
             "deductible_remaining_after":   profile["deductible_remaining"],
             "member_pays":                  estimated_total_cost,
             "insurer_pays":                 0.0,
+            "estimated_member_responsibility": estimated_total_cost,
+            "estimated_plan_responsibility": 0.0,
             "oop_cap_applied":              False,
+            "oop_max_impact":                "No plan payment; service is not covered.",
             "cost_sharing_type":            "not_covered",
             "note":                         "Procedure is not covered under this plan.",
         }
@@ -574,11 +578,18 @@ def estimate_cost(
 
     return {
         "estimated_total_cost":       round(estimated_total_cost, 2),
+        "deductible_remaining_before": round(deductible_remaining, 2),
         "deductible_applied":          round(deductible_applied, 2),
         "deductible_remaining_after":  round(max(0.0, deductible_remaining - deductible_applied), 2),
         "member_pays":                 member_pays,
         "insurer_pays":                insurer_pays,
+        "estimated_member_responsibility": member_pays,
+        "estimated_plan_responsibility": insurer_pays,
         "oop_cap_applied":             oop_cap_applied,
+        "oop_max_impact": (
+            "This estimate is capped by the remaining out-of-pocket maximum."
+            if oop_cap_applied else "This estimate does not reach the out-of-pocket maximum."
+        ),
         "cost_sharing_type":           cost_sharing_type,
     }
 
