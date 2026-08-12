@@ -2,7 +2,6 @@ import { useCallback, useMemo, useState } from 'react';
 import './App.css';
 import Header from './components/Header';
 import MemberCard from './components/MemberCard';
-import ProgressStepper from './components/ProgressStepper';
 import VoiceControls from './components/VoiceControls';
 import ConversationHistory from './components/ConversationHistory';
 import ErrorBanner from './components/ErrorBanner';
@@ -13,16 +12,9 @@ import CoverageCard from './components/CoverageCard';
 import CostBreakdownCard from './components/CostBreakdownCard';
 import ProviderList from './components/ProviderList';
 import SlotPicker from './components/SlotPicker';
-import BookingConfirmationModal from './components/BookingConfirmationModal';
+import BookingConfirmationPrompt from './components/BookingConfirmationPrompt';
 import BookingConfirmationCard from './components/BookingConfirmationCard';
-import {
-  cancelBooking,
-  changeTime,
-  confirmBooking,
-  selectProvider,
-  selectSlot,
-  sendMessage,
-} from './services/api';
+import { selectProvider, selectSlot, sendMessage } from './services/api';
 import { useSpeechRecognition } from './hooks/useSpeechRecognition';
 import { useSpeechSynthesis } from './hooks/useSpeechSynthesis';
 import { displayTranscriptText, isVerificationExchange } from './utils/formatters';
@@ -55,10 +47,7 @@ function pendingFromResponse(data) {
 export default function App() {
   const [sessionId] = useState(newSessionId);
   const [transcript, setTranscript] = useState([]);
-  const [reviewTranscript, setReviewTranscript] = useState('');
-  const [textValue, setTextValue] = useState('');
   const [member, setMember] = useState(null);
-  const [sessionState, setSessionState] = useState({ current_step: 'verify', authenticated: false });
   const [structuredData, setStructuredData] = useState(null);
   const [pendingBooking, setPendingBooking] = useState(null);
   const [isProcessing, setIsProcessing] = useState(false);
@@ -72,7 +61,6 @@ export default function App() {
       setStructuredData(data.structured_data);
       if (data.structured_data?.type === 'member_card') setMember(data.structured_data);
     }
-    if (data?.session_state) setSessionState(data.session_state);
     const nextPending = pendingFromResponse(data);
     if (nextPending !== undefined) setPendingBooking(nextPending);
     if (data?.reply_text) {
@@ -108,10 +96,9 @@ export default function App() {
     }
   }, [applyResponse, isProcessing, sessionId]);
 
-  const onFinalTranscript = useCallback((text) => {
-    setReviewTranscript(text);
-  }, []);
-  const speech = useSpeechRecognition({ onFinalTranscript, onBargeIn: cancel });
+  // A completed voice transcript is submitted immediately. There is no
+  // transcript approval step, including for the final spoken "yes".
+  const speech = useSpeechRecognition({ onFinalTranscript: sendUtterance, onBargeIn: cancel });
 
   const runAction = useCallback(async (action) => {
     if (actionBusy) return;
@@ -127,48 +114,12 @@ export default function App() {
     }
   }, [actionBusy, applyResponse]);
 
-  const handleTextSubmit = (event) => {
-    event.preventDefault();
-    if (!textValue.trim()) return;
-    const message = textValue;
-    setTextValue('');
-    sendUtterance(message);
-  };
-
-  const handleReviewSend = () => {
-    const message = reviewTranscript;
-    setReviewTranscript('');
-    sendUtterance(message);
-  };
-
-  const handleReviewEdit = () => {
-    setTextValue(reviewTranscript);
-    setReviewTranscript('');
-  };
-
-  const handleReviewRetry = () => {
-    setReviewTranscript('');
-    speech.start();
-  };
-
   const handleProviderSelect = useCallback((providerId) => {
     runAction(() => selectProvider(sessionId, providerId));
   }, [runAction, sessionId]);
 
   const handleSlotSelect = useCallback((slotId) => {
     runAction(() => selectSlot(sessionId, slotId));
-  }, [runAction, sessionId]);
-
-  const handleConfirm = useCallback(() => {
-    runAction(() => confirmBooking(sessionId));
-  }, [runAction, sessionId]);
-
-  const handleChangeTime = useCallback(() => {
-    runAction(() => changeTime(sessionId));
-  }, [runAction, sessionId]);
-
-  const handleCancelBooking = useCallback(() => {
-    runAction(() => cancelBooking(sessionId));
   }, [runAction, sessionId]);
 
   const activeCard = useMemo(() => {
@@ -184,46 +135,47 @@ export default function App() {
       case 'book_appointment':
         return structuredData.data?.status === 'scheduled'
           ? <BookingConfirmationCard data={structuredData.data} />
-          : null;
+          : pendingBooking && <BookingConfirmationPrompt booking={pendingBooking} />;
       default: return null;
     }
-  }, [handleProviderSelect, handleSlotSelect, structuredData]);
+  }, [handleProviderSelect, handleSlotSelect, pendingBooking, structuredData]);
 
   return (
     <div className="app-shell">
       <Header />
       <main className="app-main">
-        <MemberCard member={member} />
-        <ProgressStepper currentStep={sessionState.current_step} authenticated={sessionState.authenticated} />
-        <ErrorBanner message={error || speech.error} onDismiss={() => setError('')} />
-        {activeCard && <div className="result-stack">{activeCard}</div>}
-        <VoiceControls
-          isListening={speech.isListening}
-          isProcessing={isProcessing || actionBusy}
-          isSpeaking={isSpeaking}
-          supported={speech.supported}
-          liveTranscript={speech.liveTranscript}
-          speechError={speech.error}
-          reviewTranscript={reviewTranscript}
-          textValue={textValue}
-          onTextChange={setTextValue}
-          onTextSubmit={handleTextSubmit}
-          onStartListening={speech.start}
-          onStopListening={speech.stop}
-          onSendReview={handleReviewSend}
-          onEditReview={handleReviewEdit}
-          onRetryReview={handleReviewRetry}
+        <ErrorBanner
+          message={error || speech.error}
+          onDismiss={() => { setError(''); speech.clearError(); }}
         />
-        <ConversationHistory transcript={transcript} />
-        <p className="prototype-disclaimer">Prototype demo — provider, plan, coverage, cost, and scheduling information is simulated.</p>
+        <div className="workspace-grid">
+          <section className="conversation-column">
+            <VoiceControls
+              isListening={speech.isListening}
+              isProcessing={isProcessing || actionBusy}
+              isSpeaking={isSpeaking}
+              supported={speech.supported}
+              liveTranscript={speech.liveTranscript}
+              speechError={speech.error}
+              onStartListening={speech.start}
+              onStopListening={speech.stop}
+            />
+            <ConversationHistory transcript={transcript} />
+          </section>
+          <aside className="context-column">
+            <MemberCard member={member} />
+            {activeCard || (
+              <section className="context-empty">
+                <span className="eyebrow">Secure voice session</span>
+                <h2>Your benefits details will appear here</h2>
+                <p>Tap the microphone and speak naturally. Your message is sent automatically when you finish speaking.</p>
+                <span className="privacy-note">Verification information is masked in the conversation history.</span>
+              </section>
+            )}
+            <p className="prototype-disclaimer">Prototype demo — provider, plan, coverage, cost, and scheduling information is simulated.</p>
+          </aside>
+        </div>
       </main>
-      <BookingConfirmationModal
-        booking={pendingBooking && !pendingBooking.pending_booking_confirmed ? pendingBooking : null}
-        onConfirm={handleConfirm}
-        onChangeTime={handleChangeTime}
-        onCancel={handleCancelBooking}
-        busy={actionBusy}
-      />
     </div>
   );
 }

@@ -1391,11 +1391,11 @@ def select_slot_action(body: SlotActionRequest):
             reply_text=(
                 f"I have {state.selected_provider_name or 'the selected provider'} at "
                 f"{slot.get('datetime_display', slot.get('datetime'))} ready to confirm. "
+                "Nothing has been booked yet. Say yes to give final confirmation."
                 + (
-                    "Before I book, would you like me to check what your plan covers for this visit? "
-                    "You can also confirm the booking now."
+                    " You can ask me to check coverage before confirming."
                     if not state.coverage_checked
-                    else "Would you like me to book it?"
+                    else ""
                 )
             ),
             structured_data={
@@ -1409,11 +1409,7 @@ def select_slot_action(body: SlotActionRequest):
             turn_id=turn_id,
             intent="booking_request",
             session_state=_public_session_state(updated),
-            ui_actions=[
-                {"type": "confirm_booking", "label": "Confirm appointment"},
-                {"type": "change_time", "label": "Choose another time"},
-                {"type": "cancel_booking", "label": "Cancel"},
-            ],
+            ui_actions=[],
         )
 
 

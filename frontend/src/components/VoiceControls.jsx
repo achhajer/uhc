@@ -1,4 +1,4 @@
-import TranscriptReview from './TranscriptReview';
+import { displayTranscriptText } from '../utils/formatters';
 
 export default function VoiceControls({
   isListening,
@@ -7,25 +7,18 @@ export default function VoiceControls({
   supported,
   liveTranscript,
   speechError,
-  reviewTranscript,
-  textValue,
-  onTextChange,
-  onTextSubmit,
   onStartListening,
   onStopListening,
-  onSendReview,
-  onEditReview,
-  onRetryReview,
 }) {
   return (
     <section className="interaction-card">
       <div className="interaction-topline">
         <div>
-          <span className="eyebrow">Talk or type</span>
+          <span className="eyebrow">Voice assistant</span>
           <h2>{isProcessing ? 'Checking your benefits…' : isSpeaking ? 'Assistant speaking' : isListening ? 'Listening now' : 'How can we help?'}</h2>
         </div>
         <span className={`connection-badge ${supported ? 'ready' : 'limited'}`}>
-          {supported ? 'Voice ready' : 'Type fallback'}
+          {supported ? 'Voice ready' : 'Voice unavailable'}
         </span>
       </div>
 
@@ -41,40 +34,20 @@ export default function VoiceControls({
           <span className="mic-glyph">{isListening ? '■' : '●'}</span>
         </button>
         <div className="voice-status">
-          <strong>{isListening ? 'Speak your question' : isSpeaking ? 'You can interrupt at any time' : 'Use the microphone or type below'}</strong>
-          <span>{isListening ? 'When you finish, review the words before sending.' : 'Your verification details are never shown in the transcript.'}</span>
+          <strong>{isListening ? 'Speak naturally' : isSpeaking ? 'You can interrupt at any time' : 'Tap the microphone to speak'}</strong>
+          <span>{isListening ? 'Your message sends automatically when you finish speaking.' : 'There is no transcript approval step. Just speak and continue.'}</span>
         </div>
       </div>
 
       {liveTranscript && (
         <div className="live-transcript" aria-live="polite">
-          <span className="eyebrow">Live transcript</span>
-          <p>{/^\d{4}$/.test(liveTranscript.trim()) ? 'Verification information captured' : liveTranscript}</p>
+          <span className="eyebrow">Listening</span>
+          <p>{displayTranscriptText(liveTranscript)}</p>
         </div>
       )}
 
       {speechError && <p className="inline-error" role="status">{speechError}</p>}
-
-      {reviewTranscript ? (
-        <TranscriptReview
-          text={reviewTranscript}
-          onSend={onSendReview}
-          onEdit={onEditReview}
-          onRetry={onRetryReview}
-        />
-      ) : (
-        <form className="text-composer" onSubmit={onTextSubmit}>
-          <label htmlFor="message-input" className="sr-only">Type a message</label>
-          <input
-            id="message-input"
-            value={textValue}
-            onChange={(event) => onTextChange(event.target.value)}
-            placeholder="Type a question if you prefer…"
-            disabled={isListening || isProcessing}
-          />
-          <button type="submit" className="primary-button" disabled={!textValue.trim() || isListening || isProcessing}>Send</button>
-        </form>
-      )}
+      {!supported && <p className="inline-error" role="status">Voice recognition is unavailable in this browser. Please open the assistant in a supported browser.</p>}
     </section>
   );
 }

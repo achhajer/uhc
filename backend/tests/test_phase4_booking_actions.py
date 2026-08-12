@@ -115,6 +115,8 @@ def test_slot_selection_creates_pending_booking_but_does_not_insert():
     assert called == []
     assert response.structured_data["data"]["status"] == "confirmation_required"
     assert response.session_state["current_step"] == "confirm"
+    assert "say yes" in response.reply_text.lower()
+    assert response.ui_actions == []
 
 
 def test_confirm_action_inserts_only_after_deterministic_confirmation():

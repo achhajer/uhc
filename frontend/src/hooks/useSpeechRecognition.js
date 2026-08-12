@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 const errorMessages = {
-  'no-speech': "I didn't catch anything. You can try speaking again or type your question.",
-  'audio-capture': "I couldn't access your microphone. You can continue by typing.",
-  'not-allowed': 'Microphone access is blocked. You can enable it in your browser or continue by typing.',
-  network: "I couldn't reach the voice service. Please try again or type your question.",
+  'no-speech': "I didn't catch anything. Tap the microphone and try again.",
+  'audio-capture': "I couldn't access your microphone. Check your microphone permissions and try again.",
+  'not-allowed': 'Microphone access is blocked. Enable it in your browser to continue.',
+  network: "I couldn't reach the voice service. Please try again.",
 };
 
 export function useSpeechRecognition({ onFinalTranscript, onBargeIn }) {
@@ -49,7 +49,7 @@ export function useSpeechRecognition({ onFinalTranscript, onBargeIn }) {
       setLiveTranscript(text);
     };
     recognition.onerror = (event) => {
-      if (event.error !== 'aborted') setError(errorMessages[event.error] || 'Voice input failed. You can continue by typing.');
+      if (event.error !== 'aborted') setError(errorMessages[event.error] || 'Voice input failed. Please try again.');
       setIsListening(false);
     };
     recognition.onend = () => {
@@ -66,7 +66,7 @@ export function useSpeechRecognition({ onFinalTranscript, onBargeIn }) {
     } catch {
       recognitionRef.current = null;
       setIsListening(false);
-      setError('Voice input could not start. You can continue by typing.');
+      setError('Voice input could not start. Please try again.');
     }
   }, [isListening, supported]);
 
