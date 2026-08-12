@@ -2,13 +2,16 @@ export function formatDateTime(value) {
   if (!value) return 'Time unavailable';
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value;
-  return date.toLocaleString([], {
+  const datePart = date.toLocaleDateString([], {
     weekday: 'short',
     month: 'short',
     day: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
   });
+  const timeOptions = { hour: 'numeric' };
+  if (date.getMinutes() !== 0) timeOptions.minute = '2-digit';
+  const timePart = date.toLocaleTimeString([], timeOptions)
+    .replace(/\b(am|pm)\b/i, (meridiem) => meridiem.toUpperCase());
+  return `${datePart} at ${timePart}`;
 }
 
 export function formatMoney(value) {

@@ -26,6 +26,7 @@ except ImportError:
 
 from supabase import create_client, Client
 from booking_guard import BookingConfirmationRequired, booking_execution_is_authorized
+from datetime_format import format_datetime_for_user
 from logger import time_tool
 from safety import EMERGENCY_PHRASES, detect_emergency
 from procedure_resolver import (
@@ -685,17 +686,12 @@ def get_available_slots(provider_id: int, date_range_days: int = 7) -> list[dict
         .execute()
     )
     slots = res.data or []
-    # P1.2: Add human-readable datetime_display so LLM reads it verbatim
+    # Add a compact human-readable datetime so the LLM and TTS do not read
+    # raw ISO timestamps or zero-valued minutes/seconds aloud.
     for slot in slots:
-        try:
-            dt = datetime.fromisoformat(slot["datetime"].replace("Z", "+00:00"))
-            # Cross-platform: avoid %-d / %-I which are Linux-only
-            day   = str(dt.day)
-            hour  = str(dt.hour % 12 or 12)
-            ampm  = "AM" if dt.hour < 12 else "PM"
-            slot["datetime_display"] = dt.strftime(f"%a %b {day} at {hour}:%M {ampm}")
-        except Exception:
-            slot["datetime_display"] = slot["datetime"]
+        slot["datetime_display"] = (
+            format_datetime_for_user(slot.get("datetime")) or slot.get("datetime")
+        )
         # Drop provider_id per slot — already known from request
         slot.pop("provider_id", None)
     return slots
@@ -716,13 +712,9 @@ def get_available_slot(slot_id: int, provider_id: int | None = None) -> dict:
     slot = result.data
     if not slot:
         raise ValueError(f"Slot {slot_id} is not available.")
-    try:
-        dt = datetime.fromisoformat(slot["datetime"].replace("Z", "+00:00"))
-        slot["datetime_display"] = dt.strftime(
-            f"%a %b {dt.day} at {dt.hour % 12 or 12}:%M {'AM' if dt.hour < 12 else 'PM'}"
-        )
-    except Exception:
-        slot["datetime_display"] = slot["datetime"]
+    slot["datetime_display"] = (
+        format_datetime_for_user(slot.get("datetime")) or slot.get("datetime")
+    )
     return slot
 
 

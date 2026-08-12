@@ -176,7 +176,7 @@ def test_explicit_typed_provider_name_advances_to_slots():
         patched(main, "_get_available_slots", lambda _provider_id: [{
             "slot_id": 9001,
             "datetime": "2026-08-13T09:00:00Z",
-            "datetime_display": "Thu Aug 13 at 9:00 AM",
+            "datetime_display": "Thu Aug 13 at 9 AM",
         }]),
         patched(main, "_run_agent_turn", lambda *_args, **_kwargs: (_ for _ in ()).throw(
             AssertionError("provider choice should not call the model")
@@ -224,7 +224,7 @@ def test_explicit_provider_name_in_initial_request_is_respected():
         patched(main, "_get_available_slots", lambda _provider_id: [{
             "slot_id": 9001,
             "datetime": "2026-08-13T09:00:00Z",
-            "datetime_display": "Thu Aug 13 at 9:00 AM",
+            "datetime_display": "Thu Aug 13 at 9 AM",
         }]),
         patched(main, "_persist_session_state", lambda *_args: None),
         patched(main, "synthesize_speech", lambda _text: None),

@@ -81,6 +81,7 @@ from booking_guard import (
     is_explicit_booking_confirmation,
     register_pending_booking,
 )
+from datetime_format import format_datetime_for_user, normalize_datetime_text
 from privacy import (
     REDACTED_VERIFICATION_INPUT,
     is_sensitive_auth_turn,
@@ -1004,9 +1005,10 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
                 ) from exc
 
             details = booking_result.get("confirmation_details") or {}
+            confirmation_time = format_datetime_for_user(details.get("datetime")) or "the selected time"
             reply_text = (
                 f"Your appointment is confirmed with {details.get('provider_name', 'the selected provider')} "
-                f"for {details.get('datetime', 'the selected time')}. "
+                f"for {confirmation_time}. "
                 f"Confirmation number {booking_result.get('appointment_id')}."
             )
             tool_results = [{
@@ -1073,6 +1075,8 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
                 response_intent = "provider_search"
             tool_results = pre_turn_results + agent_tool_results
             agent_turn_ms = (time.perf_counter() - t0_agent) * 1000.0
+
+        reply_text = normalize_datetime_text(reply_text or "")
 
         _update_auth_stage(
             body.session_id, body.text, tool_results, current_stage=auth_stage
@@ -1349,9 +1353,10 @@ def agent_stream(body: MessageRequest):
                     ) from exc
 
                 details = booking_result.get("confirmation_details") or {}
+                confirmation_time = format_datetime_for_user(details.get("datetime")) or "the selected time"
                 reply_text = (
                     f"Your appointment is confirmed with {details.get('provider_name', 'the selected provider')} "
-                    f"for {details.get('datetime', 'the selected time')}. "
+                    f"for {confirmation_time}. "
                     f"Confirmation number {booking_result.get('appointment_id')}."
                 )
                 tool_results = [{
@@ -1409,6 +1414,7 @@ def agent_stream(body: MessageRequest):
                         "provider_search", 1.0, reason="provider choice required"
                     )
                 tool_results = pre_turn_results + agent_tool_results
+            reply_text = normalize_datetime_text(reply_text or "")
             structured_data = (
                 {"type": "find_innetwork_providers", "data": provider_options_for_response}
                 if provider_options_for_response
@@ -1646,7 +1652,7 @@ def select_slot_action(body: SlotActionRequest):
         return MessageResponse(
             reply_text=(
                 f"I have {state.selected_provider_name or 'the selected provider'} at "
-                f"{slot.get('datetime_display', slot.get('datetime'))} ready to confirm. "
+                f"{format_datetime_for_user(slot.get('datetime')) or slot.get('datetime_display') or 'the selected time'} ready to confirm. "
                 "Nothing has been booked yet. Say yes to give final confirmation."
                 + (
                     " You can ask me to check coverage before confirming."
@@ -1720,10 +1726,11 @@ def confirm_booking_action(body: BookingActionRequest):
         log_analytics_event(event_type="booking_completed", data={"session_id": body.session_id})
 
         details = booking_result.get("confirmation_details") or {}
+        confirmation_time = format_datetime_for_user(details.get("datetime")) or "the selected time"
         return MessageResponse(
             reply_text=(
                 f"Your appointment is confirmed with {details.get('provider_name', 'the selected provider')} "
-                f"for {details.get('datetime', 'the selected time')}. Confirmation number {booking_result.get('appointment_id')}."
+                f"for {confirmation_time}. Confirmation number {booking_result.get('appointment_id')}."
             ),
             structured_data={"type": "book_appointment", "data": booking_result},
             turn_id=turn_id,

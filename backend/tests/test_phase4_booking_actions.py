@@ -67,7 +67,7 @@ def test_provider_selection_returns_fresh_slots_without_booking():
         patched(main, "_get_available_slots", lambda _provider_id: [{
             "slot_id": 1826,
             "datetime": "2026-08-13T09:00:00Z",
-            "datetime_display": "Thu Aug 13 at 9:00 AM",
+            "datetime_display": "Thu Aug 13 at 9 AM",
         }]),
         patched(main, "_persist_session_state", lambda *_args: None),
         patched(main, "_book_appointment", lambda *_args: called.append(True)),
@@ -98,7 +98,7 @@ def test_slot_selection_creates_pending_booking_but_does_not_insert():
             "slot_id": 1826,
             "provider_id": provider_id,
             "datetime": "2026-08-13T09:00:00Z",
-            "datetime_display": "Thu Aug 13 at 9:00 AM",
+            "datetime_display": "Thu Aug 13 at 9 AM",
             "is_booked": False,
         }),
         patched(main, "_persist_session_state", lambda *_args: None),
@@ -160,6 +160,8 @@ def test_confirm_action_inserts_only_after_deterministic_confirmation():
 
     assert called == [(17, 53, 1826, "CPT-99213")]
     assert response.structured_data["data"]["status"] == "scheduled"
+    assert "Thu Aug 13 at 9 AM" in response.reply_text
+    assert "09:00:00" not in response.reply_text
     assert response.session_state["pending_booking"] is False
     assert response.session_state["current_step"] == "complete"
     assert get_pending_booking(session_id) is None

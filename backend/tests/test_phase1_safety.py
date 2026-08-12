@@ -325,6 +325,8 @@ def test_confirmed_booking_endpoint_calls_booking_once():
     assert response.intent == "booking_confirmation"
     assert response.structured_data["data"]["status"] == "scheduled"
     assert called == [(1, 2, 3, "CPT-99213")]
+    assert "for Wed Aug 12 at 9 AM" in response.reply_text
+    assert "09:00:00" not in response.reply_text
 
 
 def test_stream_endpoint_uses_three_value_agent_result():
@@ -395,6 +397,7 @@ def test_stream_confirmation_uses_deterministic_booking_gate():
 
     assert response.status_code == 200
     assert "confirmed" in response.text.lower()
+    assert '"content": "Your appointment is confirmed with Dr. Stream for Wed Aug 12 at 9 AM.' in response.text
     assert called == [(1, 2, 3, "CPT-99213")]
 
 
