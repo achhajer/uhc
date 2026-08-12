@@ -19,9 +19,12 @@ import json
 import logging
 import os
 import re
+from collections.abc import Iterable, Iterator
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from threading import RLock
 from time import perf_counter
+from typing import Any, Callable
 
 import requests
 
@@ -66,9 +69,53 @@ _CACHEABLE_NORMALIZED_PHRASES = frozenset(
     _normalize_cache_text(phrase) for phrase in CACHEABLE_TTS_PHRASES
 )
 
+# The REST path above intentionally remains MP3 for compatibility with the
+# existing /agent/tts endpoint.  Bidirectional Cloud TTS streaming does not
+# support MP3; OGG/Opus is the best fit for this browser client because it is
+# incrementally appendable by MediaSource and is natively playable in Chrome
+# and Firefox.  Keep this setting configurable so a PCM/Web Audio client can
+# be added without changing the Google voice or streaming abstraction.
+STREAMING_TTS_MODE = "streaming"
+STREAMING_AUDIO_ENCODING = "OGG_OPUS"
+STREAMING_AUDIO_MIME_TYPE = 'audio/ogg; codecs="opus"'
+STREAMING_TTS_TIMEOUT_SEC = 30.0
+_STREAMING_CACHE_CHUNK_BYTES = 16 * 1024
+
+
+def get_tts_mode() -> str:
+    """Return the selected Google TTS mode without caching environment state."""
+    configured_mode = os.environ.get("GOOGLE_TTS_MODE", "").strip().lower()
+    if not configured_mode:
+        # Development keeps the legacy REST path unless the developer opts in;
+        # production defaults to the low-latency streaming implementation.
+        configured_mode = (
+            "streaming"
+            if os.environ.get("APP_ENV", "development").strip().lower() == "production"
+            else "batch"
+        )
+    mode = configured_mode
+    return mode if mode in {"batch", STREAMING_TTS_MODE} else "batch"
+
+
+def get_streaming_audio_encoding() -> str:
+    """Return the configured streaming encoding supported by Chirp 3 HD."""
+    encoding = os.environ.get(
+        "GOOGLE_TTS_STREAMING_AUDIO_ENCODING",
+        STREAMING_AUDIO_ENCODING,
+    ).strip().upper()
+    return encoding if encoding in {"OGG_OPUS", "PCM"} else STREAMING_AUDIO_ENCODING
+
+
+def get_streaming_audio_mime_type() -> str:
+    """Return the browser MIME type for the selected streaming encoding."""
+    if get_streaming_audio_encoding() == "PCM":
+        return "audio/pcm"
+    return STREAMING_AUDIO_MIME_TYPE
+
 # The cache is process-local and contains only static Google-generated audio.
 # A lock makes hit/miss behavior safe when several voice turns arrive together.
 _TTS_CACHE: dict[str, bytes] = {}
+_STREAMING_TTS_CACHE: dict[str, bytes] = {}
 _TTS_CACHE_LOCK = RLock()
 
 _DEFAULT_METRICS = {
@@ -102,6 +149,7 @@ def clear_tts_cache() -> None:
     """Clear static audio and request-local metrics; intended for tests/admins."""
     with _TTS_CACHE_LOCK:
         _TTS_CACHE.clear()
+        _STREAMING_TTS_CACHE.clear()
     reset_last_tts_metrics()
 
 
@@ -124,11 +172,398 @@ def tts_cache_key(text: str) -> str:
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
+def streaming_tts_cache_key(text: str) -> str:
+    """Build a key for Google-generated streaming audio.
+
+    The allow-list check is deliberately performed by callers before this key
+    is used.  Including every output-relevant setting prevents an OGG/Opus
+    response from being returned for a PCM request (or a different voice).
+    """
+    encoding = get_streaming_audio_encoding()
+    key_material = {
+        "language_code": TTS_LANGUAGE_CODE,
+        "voice_name": TTS_VOICE_NAME,
+        "text": _normalize_cache_text(text),
+        "audio_encoding": encoding,
+        "audio_mime_type": get_streaming_audio_mime_type(),
+        "streaming_audio_config": {"audio_encoding": encoding},
+    }
+    serialized = json.dumps(key_material, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
 def _record_metrics(**updates: object) -> None:
     metrics = dict(_DEFAULT_METRICS)
     metrics.update(updates)
     metrics["recorded"] = True
     _last_tts_metrics.set(metrics)
+
+
+class GoogleStreamingTTSError(RuntimeError):
+    """Raised when the Google Cloud bidirectional TTS stream fails."""
+
+
+@dataclass
+class StreamingTTSMetrics:
+    """Per-stream timing and byte counters for the Google streaming path."""
+
+    tts_stream_open_ms: float = 0.0
+    first_tts_text_sent_ms: float = 0.0
+    google_tts_first_audio_ms: float = 0.0
+    tts_total_ms: float = 0.0
+    audio_chunk_count: int = 0
+    audio_bytes: int = 0
+    external_api_calls: int = 0
+    cache_hit: bool = False
+    cacheable: bool = False
+    cache_key: str | None = None
+    error: str | None = None
+    _stream_started_at: float = field(default=0.0, repr=False)
+
+    def as_dict(self) -> dict[str, Any]:
+        """Return only JSON-safe public metrics."""
+        return {
+            "tts_stream_open_ms": round(self.tts_stream_open_ms, 2),
+            "first_tts_text_sent_ms": round(self.first_tts_text_sent_ms, 2),
+            "google_tts_first_audio_ms": round(self.google_tts_first_audio_ms, 2),
+            "tts_total_ms": round(self.tts_total_ms, 2),
+            "audio_chunk_count": self.audio_chunk_count,
+            "audio_bytes": self.audio_bytes,
+            "external_api_calls": self.external_api_calls,
+            "cache_hit": self.cache_hit,
+            "cacheable": self.cacheable,
+            "cache_key": self.cache_key,
+            **({"error": self.error} if self.error else {}),
+        }
+
+
+def _load_google_texttospeech_module() -> Any:
+    """Load the official client lazily so batch-only deployments still boot."""
+    try:
+        from google.cloud import texttospeech
+    except ImportError as exc:  # pragma: no cover - exercised in deployment
+        raise GoogleStreamingTTSError(
+            "google-cloud-texttospeech is required for GOOGLE_TTS_MODE=streaming."
+        ) from exc
+    return texttospeech
+
+
+def _build_google_streaming_client(texttospeech_module: Any) -> Any:
+    """Construct one reusable official Google client.
+
+    The existing project uses a Google API key for REST TTS.  The Cloud client
+    accepts that key through ClientOptions; production deployments may instead
+    use Application Default Credentials or GOOGLE_APPLICATION_CREDENTIALS.
+    """
+    api_key = os.environ.get("GOOGLE_TTS_API_KEY", "").strip()
+    if api_key:
+        try:
+            from google.api_core.client_options import ClientOptions
+
+            return texttospeech_module.TextToSpeechClient(
+                client_options=ClientOptions(api_key=api_key),
+            )
+        except ImportError:
+            log.warning(
+                "google-api-core ClientOptions unavailable; using default Google credentials."
+            )
+    return texttospeech_module.TextToSpeechClient()
+
+
+class _GoogleStreamingAudioIterator(Iterator[bytes]):
+    """Lazy iterator over one Google bidirectional streaming RPC."""
+
+    def __init__(
+        self,
+        owner: "GoogleStreamingTTS",
+        text_chunks: Iterable[str],
+        *,
+        cancel_event: Any | None,
+        cache_text: str | None,
+        timeline_started_at: float | None,
+        timeout_sec: float,
+    ) -> None:
+        self._owner = owner
+        self._text_chunks = text_chunks
+        self._cancel_event = cancel_event
+        self._cache_text = cache_text
+        self._timeline_started_at = timeline_started_at
+        self._timeout_sec = timeout_sec
+        self.metrics = StreamingTTSMetrics()
+        self._active_call: Any | None = None
+        self._generator = self._iter_audio()
+
+    def __iter__(self) -> "_GoogleStreamingAudioIterator":
+        return self
+
+    def __next__(self) -> bytes:
+        return next(self._generator)
+
+    def close(self) -> None:
+        """Cancel the RPC and close the request/response iterator."""
+        self._cancel_rpc(self._active_call)
+        try:
+            self._generator.close()
+        except RuntimeError:
+            # A generator currently yielding a chunk will finish on the next
+            # iteration; cancellation is still best-effort and safe.
+            pass
+
+    def _is_cancelled(self) -> bool:
+        return bool(self._cancel_event is not None and self._cancel_event.is_set())
+
+    @staticmethod
+    def _cancel_rpc(call: Any | None) -> None:
+        cancel = getattr(call, "cancel", None)
+        if callable(cancel):
+            try:
+                cancel()
+            except Exception:
+                log.debug("Ignoring Google TTS stream cancellation failure", exc_info=True)
+
+    def _elapsed_from_timeline(self) -> float:
+        started_at = self._timeline_started_at or self.metrics._stream_started_at
+        return (perf_counter() - started_at) * 1000.0
+
+    def _iter_cached_audio(self, audio: bytes) -> Iterator[bytes]:
+        for offset in range(0, len(audio), _STREAMING_CACHE_CHUNK_BYTES):
+            if self._is_cancelled():
+                return
+            chunk = audio[offset : offset + _STREAMING_CACHE_CHUNK_BYTES]
+            if not chunk:
+                continue
+            if self.metrics.google_tts_first_audio_ms == 0.0:
+                self.metrics.google_tts_first_audio_ms = self._elapsed_from_timeline()
+            self.metrics.audio_chunk_count += 1
+            self.metrics.audio_bytes += len(chunk)
+            yield chunk
+
+    def _iter_audio(self) -> Iterator[bytes]:
+        stream_started_at = perf_counter()
+        self.metrics._stream_started_at = stream_started_at
+        self.metrics.tts_stream_open_ms = self._elapsed_from_timeline()
+
+        cacheable = bool(self._cache_text and is_cacheable_tts_text(self._cache_text))
+        cache_key = streaming_tts_cache_key(self._cache_text) if cacheable else None
+        self.metrics.cacheable = cacheable
+        self.metrics.cache_key = cache_key
+
+        if cache_key is not None:
+            with _TTS_CACHE_LOCK:
+                cached_audio = _STREAMING_TTS_CACHE.get(cache_key)
+            if cached_audio is not None:
+                self.metrics.cache_hit = True
+                yield from self._iter_cached_audio(cached_audio)
+                self.metrics.tts_total_ms = (perf_counter() - stream_started_at) * 1000.0
+                return
+
+        encoding_name = get_streaming_audio_encoding()
+        try:
+            texttospeech_module = self._owner._get_texttospeech_module()
+            audio_encoding = getattr(texttospeech_module.AudioEncoding, encoding_name)
+            streaming_config = texttospeech_module.StreamingSynthesizeConfig(
+                voice=texttospeech_module.VoiceSelectionParams(
+                    language_code=TTS_LANGUAGE_CODE,
+                    name=TTS_VOICE_NAME,
+                ),
+                streaming_audio_config=texttospeech_module.StreamingAudioConfig(
+                    audio_encoding=audio_encoding,
+                ),
+            )
+            config_request = texttospeech_module.StreamingSynthesizeRequest(
+                streaming_config=streaming_config,
+            )
+        except AttributeError as exc:
+            self.metrics.error = str(exc)
+            self.metrics.tts_total_ms = (perf_counter() - stream_started_at) * 1000.0
+            raise GoogleStreamingTTSError(
+                f"Google streaming audio encoding {encoding_name!r} is unavailable."
+            ) from exc
+        except GoogleStreamingTTSError as exc:
+            self.metrics.error = str(exc)
+            self.metrics.tts_total_ms = (perf_counter() - stream_started_at) * 1000.0
+            raise
+        except Exception as exc:
+            self.metrics.error = str(exc)
+            self.metrics.tts_total_ms = (perf_counter() - stream_started_at) * 1000.0
+            raise GoogleStreamingTTSError(
+                f"Google Cloud streaming TTS setup failed: {exc}"
+            ) from exc
+
+        sent_text = False
+        cache_parts: list[str] = []
+
+        def request_generator() -> Iterator[Any]:
+            nonlocal sent_text
+            # Google requires exactly one config request and requires it to be
+            # the first message in the bidirectional request stream.
+            yield config_request
+            for text in self._text_chunks:
+                if self._is_cancelled():
+                    return
+                text = str(text or "")
+                if not text.strip():
+                    continue
+                if not sent_text:
+                    sent_text = True
+                    self.metrics.first_tts_text_sent_ms = self._elapsed_from_timeline()
+                if cacheable:
+                    cache_parts.append(text)
+                yield texttospeech_module.StreamingSynthesizeRequest(
+                    input=texttospeech_module.StreamingSynthesisInput(text=text),
+                )
+
+        responses: Any | None = None
+        cache_audio = bytearray()
+        try:
+            client = self._owner._get_client(texttospeech_module)
+            self.metrics.external_api_calls = 1
+            responses = client.streaming_synthesize(
+                request_generator(),
+                timeout=self._timeout_sec,
+            )
+            self._active_call = responses
+            for response in responses:
+                if self._is_cancelled():
+                    self._cancel_rpc(responses)
+                    return
+                audio = bytes(getattr(response, "audio_content", b"") or b"")
+                if not audio:
+                    continue
+                if self.metrics.google_tts_first_audio_ms == 0.0:
+                    self.metrics.google_tts_first_audio_ms = self._elapsed_from_timeline()
+                self.metrics.audio_chunk_count += 1
+                self.metrics.audio_bytes += len(audio)
+                if cacheable:
+                    cache_audio.extend(audio)
+                yield audio
+
+            # Only successful, allow-listed, static Google output is cached.
+            # Personalized or medical text never reaches this store.
+            if (
+                cacheable
+                and cache_parts
+                and cache_audio
+                and _normalize_cache_text("".join(cache_parts))
+                == _normalize_cache_text(self._cache_text or "")
+            ):
+                with _TTS_CACHE_LOCK:
+                    _STREAMING_TTS_CACHE[cache_key] = bytes(cache_audio)
+        except GeneratorExit:
+            self._cancel_rpc(responses)
+            raise
+        except Exception as exc:
+            if self._is_cancelled():
+                self._cancel_rpc(responses)
+                return
+            self.metrics.error = str(exc)
+            raise GoogleStreamingTTSError(
+                f"Google Cloud streaming TTS failed: {exc}"
+            ) from exc
+        finally:
+            self._active_call = None
+            self.metrics.tts_total_ms = (perf_counter() - stream_started_at) * 1000.0
+
+
+class GoogleStreamingTTS:
+    """Reusable Google Cloud bidirectional streaming TTS client.
+
+    A single instance owns one lazily-created official ``TextToSpeechClient``
+    and can serve multiple turns.  Each call to :meth:`stream` creates one
+    independent RPC and sends exactly one ``StreamingSynthesizeConfig`` before
+    incremental ``StreamingSynthesisInput`` messages.
+    """
+
+    def __init__(
+        self,
+        *,
+        client: Any | None = None,
+        texttospeech_module: Any | None = None,
+        client_factory: Callable[[Any], Any] | None = None,
+    ) -> None:
+        self._client = client
+        self._texttospeech_module = texttospeech_module
+        self._client_factory = client_factory or _build_google_streaming_client
+        self._client_lock = RLock()
+
+    def _get_texttospeech_module(self) -> Any:
+        if self._texttospeech_module is None:
+            with self._client_lock:
+                if self._texttospeech_module is None:
+                    self._texttospeech_module = _load_google_texttospeech_module()
+        return self._texttospeech_module
+
+    def _get_client(self, texttospeech_module: Any) -> Any:
+        if self._client is None:
+            with self._client_lock:
+                if self._client is None:
+                    self._client = self._client_factory(texttospeech_module)
+        return self._client
+
+    def stream(
+        self,
+        text_chunks: Iterable[str],
+        *,
+        cancel_event: Any | None = None,
+        cache_text: str | None = None,
+        timeline_started_at: float | None = None,
+        timeout_sec: float | None = None,
+    ) -> _GoogleStreamingAudioIterator:
+        """Return an iterator that yields Google audio chunks immediately."""
+        configured_timeout = os.environ.get(
+            "GOOGLE_TTS_STREAM_TIMEOUT_SEC",
+            str(STREAMING_TTS_TIMEOUT_SEC),
+        )
+        try:
+            timeout = float(timeout_sec if timeout_sec is not None else configured_timeout)
+        except (TypeError, ValueError):
+            timeout = STREAMING_TTS_TIMEOUT_SEC
+        return _GoogleStreamingAudioIterator(
+            self,
+            text_chunks,
+            cancel_event=cancel_event,
+            cache_text=cache_text,
+            timeline_started_at=timeline_started_at,
+            timeout_sec=timeout,
+        )
+
+    def stream_text(
+        self,
+        text: str,
+        *,
+        cancel_event: Any | None = None,
+        timeline_started_at: float | None = None,
+        timeout_sec: float | None = None,
+    ) -> _GoogleStreamingAudioIterator:
+        """Stream one complete phrase, using the safe static cache if eligible."""
+        return self.stream(
+            [text],
+            cancel_event=cancel_event,
+            cache_text=text,
+            timeline_started_at=timeline_started_at,
+            timeout_sec=timeout_sec,
+        )
+
+
+_DEFAULT_STREAMING_TTS: GoogleStreamingTTS | None = None
+_DEFAULT_STREAMING_TTS_LOCK = RLock()
+
+
+def get_google_streaming_tts() -> GoogleStreamingTTS:
+    """Return the process-reused Google streaming client abstraction."""
+    global _DEFAULT_STREAMING_TTS
+    if _DEFAULT_STREAMING_TTS is None:
+        with _DEFAULT_STREAMING_TTS_LOCK:
+            if _DEFAULT_STREAMING_TTS is None:
+                _DEFAULT_STREAMING_TTS = GoogleStreamingTTS()
+    return _DEFAULT_STREAMING_TTS
+
+
+def reset_google_streaming_tts_for_tests() -> None:
+    """Drop the lazy client so tests can inject a fresh fake transport."""
+    global _DEFAULT_STREAMING_TTS
+    with _DEFAULT_STREAMING_TTS_LOCK:
+        _DEFAULT_STREAMING_TTS = None
 
 
 def synthesize_speech(text: str) -> bytes | None:

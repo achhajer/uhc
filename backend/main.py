@@ -38,8 +38,8 @@ import re
 import time
 import logging
 import inspect
-from queue import Queue
-from threading import Thread
+from queue import Empty, Queue
+from threading import Event, Thread
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Callable
@@ -69,7 +69,12 @@ from agent import (
 )
 from tts import (
     CACHEABLE_TTS_PHRASES,
+    GoogleStreamingTTSError,
     get_last_tts_metrics,
+    get_google_streaming_tts,
+    get_streaming_audio_encoding,
+    get_streaming_audio_mime_type,
+    get_tts_mode,
     reset_last_tts_metrics,
     synthesize_speech,
 )
@@ -501,9 +506,9 @@ def _fast_greeting_response(
 ) -> MessageResponse:
     """Answer a pure greeting without DB, LLM, or cloud-TTS latency.
 
-    Google Cloud TTS is requested by the frontend through ``/agent/tts``
-    after this immediate text response. This keeps the greeting fast without
-    silently making browser speech the normal voice.
+    Google Cloud TTS is requested by the frontend after this immediate text
+    response. The configured stream path uses the bidirectional client; the
+    compatibility path uses ``/agent/tts``.
     """
     state = get_session_state(body.session_id)
     member_id = _session_member_id.get(body.session_id)
@@ -2315,6 +2320,54 @@ def _sse_event(payload: dict[str, Any]) -> str:
     return f"data: {json.dumps(payload, default=str)}\n\n"
 
 
+class _StreamingPhraseBuffer:
+    """Turn model deltas into sentence-sized Google TTS inputs.
+
+    Google recommends complete terminating sentences for streaming input. The
+    buffer preserves every character, flushes at sentence punctuation, and
+    bounds an answer that has no punctuation so a long model turn still starts
+    speaking before generation completes.
+    """
+
+    _BOUNDARY = re.compile(r"(?<=[.!?])\s+")
+    _MAX_CHARS = 180
+
+    def __init__(self) -> None:
+        self._buffer = ""
+
+    def push(self, text: str) -> list[str]:
+        if not text:
+            return []
+        self._buffer += text
+        phrases: list[str] = []
+        while True:
+            boundary = self._BOUNDARY.search(self._buffer)
+            if boundary is None:
+                break
+            phrase = self._buffer[: boundary.end()]
+            self._buffer = self._buffer[boundary.end() :]
+            if phrase.strip():
+                phrases.append(phrase)
+
+        while len(self._buffer) >= self._MAX_CHARS:
+            split_at = self._buffer.rfind(" ", 0, self._MAX_CHARS + 1)
+            if split_at <= 0:
+                split_at = self._MAX_CHARS
+            phrase = self._buffer[:split_at]
+            self._buffer = self._buffer[split_at:]
+            if phrase.strip():
+                phrases.append(phrase)
+        return phrases
+
+    def flush(self) -> list[str]:
+        phrase = self._buffer
+        self._buffer = ""
+        return [phrase] if phrase.strip() else []
+
+
+_TTS_TEXT_SENTINEL = object()
+
+
 def _run_in_client_timezone(
     client_timezone: str | None,
     callback: Callable[..., Any],
@@ -2379,9 +2432,125 @@ def _stream_model_route_response(
 
         event_queue: Queue[tuple[str, Any]] = Queue()
         worker_tools: list[dict] = []
+        streaming_tts_enabled = get_tts_mode() == "streaming"
+        tts_text_queue: Queue[Any] | None = (
+            Queue() if streaming_tts_enabled else None
+        )
+        tts_cancel_event = Event()
+        tts_input_closed = Event()
+        tts_phrase_buffer = _StreamingPhraseBuffer()
+        model_delta_seen = Event()
+        tts_thread: Thread | None = None
+        tts_metrics: dict[str, Any] = {}
+
+        def close_tts_input() -> None:
+            if not streaming_tts_enabled or tts_text_queue is None:
+                return
+            if not tts_input_closed.is_set():
+                tts_input_closed.set()
+                tts_text_queue.put(_TTS_TEXT_SENTINEL)
+
+        def tts_text_iterator():
+            if tts_text_queue is None:
+                return
+            while True:
+                text_item = tts_text_queue.get()
+                if text_item is _TTS_TEXT_SENTINEL:
+                    return
+                if tts_cancel_event.is_set():
+                    return
+                if str(text_item).strip():
+                    yield str(text_item)
+
+        def _reply_from_turn_result(turn_result: Any) -> str:
+            if isinstance(turn_result, tuple) and turn_result:
+                return str(turn_result[0] or "")
+            return ""
+
+        def tts_worker() -> None:
+            nonlocal tts_metrics
+            stream_handle: Any | None = None
+            try:
+                event_queue.put((
+                    "event",
+                    {
+                        "type": "status",
+                        "status": "tts_streaming",
+                        "turn_id": stream_turn_id,
+                        "audio_encoding": get_streaming_audio_encoding(),
+                        "audio_mime_type": get_streaming_audio_mime_type(),
+                    },
+                ))
+                streaming_tts = get_google_streaming_tts()
+                stream_handle = streaming_tts.stream(
+                    tts_text_iterator(),
+                    cancel_event=tts_cancel_event,
+                    timeline_started_at=request_started,
+                )
+                for chunk_index, audio_chunk in enumerate(stream_handle):
+                    if tts_cancel_event.is_set():
+                        break
+                    if not audio_chunk:
+                        continue
+                    event_queue.put((
+                        "event",
+                        {
+                            "type": "audio_chunk",
+                            "audio_content": base64.b64encode(audio_chunk).decode("ascii"),
+                            "audio_encoding": get_streaming_audio_encoding(),
+                            "audio_mime_type": get_streaming_audio_mime_type(),
+                            "chunk_index": chunk_index,
+                        },
+                    ))
+                metrics = getattr(stream_handle, "metrics", None)
+                if hasattr(metrics, "as_dict"):
+                    tts_metrics = metrics.as_dict()
+                elif isinstance(metrics, dict):
+                    tts_metrics = dict(metrics)
+            except GoogleStreamingTTSError as exc:
+                log.warning("Google streaming TTS unavailable: %s", exc)
+                event_queue.put((
+                    "event",
+                    {
+                        "type": "tts_error",
+                        "message": "Google Cloud TTS streaming is unavailable.",
+                    },
+                ))
+                metrics = getattr(stream_handle, "metrics", None)
+                if hasattr(metrics, "as_dict"):
+                    tts_metrics = metrics.as_dict()
+                tts_metrics.setdefault("error", str(exc))
+            except Exception as exc:
+                log.exception("Google streaming TTS failed")
+                event_queue.put((
+                    "event",
+                    {
+                        "type": "tts_error",
+                        "message": "Google Cloud TTS streaming failed.",
+                    },
+                ))
+                metrics = getattr(stream_handle, "metrics", None)
+                if hasattr(metrics, "as_dict"):
+                    tts_metrics = metrics.as_dict()
+                tts_metrics.setdefault("error", str(exc))
+            finally:
+                if stream_handle is not None:
+                    close = getattr(stream_handle, "close", None)
+                    if callable(close):
+                        close()
+                event_queue.put(("tts_done", dict(tts_metrics)))
 
         def receive_event(event: dict[str, Any]) -> None:
+            if event.get("type") == "model_text_delta":
+                model_delta_seen.set()
             event_queue.put(("event", event))
+            if (
+                streaming_tts_enabled
+                and tts_text_queue is not None
+                and event.get("type") == "model_text_delta"
+            ):
+                for phrase in tts_phrase_buffer.push(str(event.get("text") or "")):
+                    tts_text_queue.put(phrase)
 
         def worker() -> None:
             timezone_token = set_display_timezone(body.client_timezone)
@@ -2389,8 +2558,22 @@ def _stream_model_route_response(
             tools_token = current_turn_tools.set(worker_tools)
             turn_token = current_turn_id.set(stream_turn_id)
             try:
-                event_queue.put(("result", turn_runner(receive_event)))
+                turn_result = turn_runner(receive_event)
+                if streaming_tts_enabled and tts_text_queue is not None:
+                    # Compatibility runners may not expose model deltas. Feed
+                    # their completed response to TTS only in that fallback;
+                    # real LangGraph/model streams are sent incrementally.
+                    if not model_delta_seen.is_set():
+                        fallback_text = _reply_from_turn_result(turn_result)
+                        if fallback_text:
+                            for phrase in tts_phrase_buffer.push(fallback_text):
+                                tts_text_queue.put(phrase)
+                    for phrase in tts_phrase_buffer.flush():
+                        tts_text_queue.put(phrase)
+                    close_tts_input()
+                event_queue.put(("result", turn_result))
             except BaseException as exc:  # propagate through the SSE boundary
+                close_tts_input()
                 event_queue.put(("error", exc))
             finally:
                 active_session_id.reset(session_token)
@@ -2403,15 +2586,32 @@ def _stream_model_route_response(
             name=f"uhc-agent-stream-{stream_turn_id}",
             daemon=True,
         )
+        if streaming_tts_enabled:
+            tts_thread = Thread(
+                target=tts_worker,
+                name=f"uhc-tts-stream-{stream_turn_id}",
+                daemon=True,
+            )
+            tts_thread.start()
         worker_thread.start()
 
         first_text_ms: float | None = None
         emitted_model_delta = False
         turn_result: Any = None
         stream_error: BaseException | None = None
+        result_received = False
+        tts_finished = not streaming_tts_enabled
         try:
-            while True:
-                kind, value = event_queue.get()
+            while not (result_received and tts_finished):
+                try:
+                    kind, value = event_queue.get(timeout=0.5)
+                except Empty:
+                    if (
+                        result_received
+                        and (tts_thread is None or not tts_thread.is_alive())
+                    ):
+                        tts_finished = True
+                    continue
                 if kind == "event":
                     event = dict(value)
                     event_type = event.get("type")
@@ -2445,6 +2645,11 @@ def _stream_model_route_response(
                         # Preserve the established stream event for clients
                         # that already consume text_delta.
                         yield _sse_event({"type": "text_delta", "text": text_delta})
+                    elif event_type in {"audio_chunk", "tts_error"}:
+                        # Audio is base64 encoded per chunk only because SSE is
+                        # a text transport; the backend never builds a full
+                        # audio file before yielding these events.
+                        yield _sse_event(event)
                     elif event_type in {"tool_start", "tool_end"}:
                         # Tool arguments/results are intentionally not exposed
                         # on the speech event; only lifecycle metadata travels.
@@ -2458,13 +2663,23 @@ def _stream_model_route_response(
                     continue
                 if kind == "error":
                     stream_error = value
-                    break
-                turn_result = value
-                break
+                    result_received = True
+                    continue
+                if kind == "result":
+                    turn_result = value
+                    result_received = True
+                    continue
+                if kind == "tts_done":
+                    tts_metrics = dict(value or {})
+                    tts_finished = True
         finally:
-            # The worker normally exits before the result is consumed.  Keep
-            # the join bounded so an aborted client cannot pin the request.
-            worker_thread.join(timeout=0.1)
+            # Closing an SSE response (for example after barge-in) stops new
+            # text inputs and asks both the model and Google RPC to finish.
+            tts_cancel_event.set()
+            close_tts_input()
+            worker_thread.join(timeout=0.5)
+            if tts_thread is not None:
+                tts_thread.join(timeout=0.5)
 
         if stream_error is not None:
             log_latency_event(
@@ -2656,8 +2871,24 @@ def _stream_model_route_response(
                 for key in ("rag_ms", "embedding_ms", "retrieval_ms")
                 if key in turn_timing
             },
+            **{
+                key: tts_metrics[key]
+                for key in (
+                    "tts_stream_open_ms",
+                    "first_tts_text_sent_ms",
+                    "google_tts_first_audio_ms",
+                    "tts_total_ms",
+                    "audio_chunk_count",
+                    "audio_bytes",
+                    "external_api_calls",
+                    "cache_hit",
+                    "cacheable",
+                )
+                if key in tts_metrics
+            },
         }
         metadata = {
+            "turn_id": stream_turn_id,
             "intent": decision.intent,
             "reply_text": reply_text,
             "session_state": _public_session_state(state),
@@ -2688,7 +2919,15 @@ def _stream_model_route_response(
             model_complete_ms=stream_timing["model_complete_ms"],
         )
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2927,8 +3166,8 @@ def agent_tts(body: TtsRequest):
     """Synthesize Google Cloud TTS without delaying the agent response.
 
     Fast paths and RAG responses intentionally return text before this network
-    call completes. The frontend requests the audio immediately afterward and
-    only uses browser speech if Google Cloud TTS is unavailable.
+    call completes. The frontend requests Google-generated audio immediately
+    afterward when a streaming response is unavailable.
     """
     text = body.text.strip()
     if not text:
@@ -2956,7 +3195,7 @@ def agent_tts(body: TtsRequest):
             session_id=body.session_id,
             turn_id=body.turn_id,
             duration_ms=tts_ms,
-            status="fallback_browser",
+            status="unavailable",
             path="tts",
             tts_lookup_ms=round(float(tts_metrics.get("tts_lookup_ms", 0.0)), 2),
             tts_api_ms=round(float(tts_metrics.get("tts_api_ms", 0.0)), 2),
@@ -3572,7 +3811,7 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
                 "tts_request_end",
                 session_id=body.session_id,
                 duration_ms=tts_ms,
-                status="success" if tts_bytes else "fallback_browser",
+                status="success" if tts_bytes else "unavailable",
                 path="message",
                 tts_lookup_ms=tts_lookup_ms,
                 tts_api_ms=tts_api_ms,
@@ -3584,7 +3823,7 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
                 audio_content = _b64.b64encode(tts_bytes).decode("utf-8")
                 log.info("Cloud TTS synthesized %d bytes in %.1fms", len(tts_bytes), tts_ms)
             else:
-                log.info("Cloud TTS unavailable (%.1fms) — frontend will request its fallback", tts_ms)
+                log.info("Cloud TTS unavailable (%.1fms)", tts_ms)
 
         # 4. Pick best structured_data for frontend card rendering
         structured_data = (
@@ -3768,7 +4007,9 @@ def agent_stream(body: MessageRequest):
                 "data": {"action": "call_911"},
             }
             metadata = {
+                "turn_id": stream_turn_id,
                 "intent": "emergency",
+                "reply_text": reply_text,
                 "session_state": {
                     "current_step": "emergency",
                     "authenticated": False,
@@ -3811,7 +4052,9 @@ def agent_stream(body: MessageRequest):
             stream_turn_timing = dict(fast_response.timing)
             routing_ms = float(fast_response.timing.get("routing_ms", 0.0))
             metadata = {
+                "turn_id": stream_turn_id,
                 "intent": fast_response.intent,
+                "reply_text": reply_text,
                 "session_state": fast_response.session_state,
                 "ui_actions": fast_response.ui_actions,
                 "safety_flags": [],
@@ -4251,7 +4494,9 @@ def agent_stream(body: MessageRequest):
                 tool_results,
             )
             metadata = {
+                "turn_id": stream_turn_id,
                 "intent": decision.intent,
+                "reply_text": reply_text,
                 "session_state": _public_session_state(state),
                 "ui_actions": _ui_actions_for(state),
                 "safety_flags": [],
@@ -4294,9 +4539,6 @@ def agent_stream(body: MessageRequest):
         events.append(
             f"data: {json.dumps({'type': 'structured_data', 'data': structured_data})}\n\n"
         )
-    events.append(f"data: {json.dumps({'type': 'metadata', **metadata})}\n\n")
-    events.append(f"data: {json.dumps({'type': 'done', **metadata})}\n\n")
-    events.append("data: [DONE]\n\n")
 
     def event_generator():
         stream_started = time.perf_counter()
@@ -4309,10 +4551,94 @@ def agent_stream(body: MessageRequest):
             path="stream",
         )
         completed = False
+        tts_cancel_event = Event()
+        stream_handle: Any | None = None
         try:
             yield from events
+            tts_metrics: dict[str, Any] = {}
+            if get_tts_mode() == "streaming":
+                yield _sse_event({
+                    "type": "status",
+                    "status": "tts_streaming",
+                    "turn_id": stream_turn_id,
+                    "audio_encoding": get_streaming_audio_encoding(),
+                    "audio_mime_type": get_streaming_audio_mime_type(),
+                })
+                try:
+                    stream_handle = get_google_streaming_tts().stream_text(
+                        reply_text,
+                        cancel_event=tts_cancel_event,
+                        timeline_started_at=request_started,
+                    )
+                    for chunk_index, audio_chunk in enumerate(stream_handle):
+                        if tts_cancel_event.is_set():
+                            break
+                        if not audio_chunk:
+                            continue
+                        yield _sse_event({
+                            "type": "audio_chunk",
+                            "audio_content": base64.b64encode(audio_chunk).decode("ascii"),
+                            "audio_encoding": get_streaming_audio_encoding(),
+                            "audio_mime_type": get_streaming_audio_mime_type(),
+                            "chunk_index": chunk_index,
+                        })
+                    metrics = getattr(stream_handle, "metrics", None)
+                    if hasattr(metrics, "as_dict"):
+                        tts_metrics = metrics.as_dict()
+                    elif isinstance(metrics, dict):
+                        tts_metrics = dict(metrics)
+                except GoogleStreamingTTSError as exc:
+                    log.warning("Google streaming TTS unavailable: %s", exc)
+                    yield _sse_event({
+                        "type": "tts_error",
+                        "message": "Google Cloud TTS streaming is unavailable.",
+                    })
+                    metrics = getattr(stream_handle, "metrics", None)
+                    if hasattr(metrics, "as_dict"):
+                        tts_metrics = metrics.as_dict()
+                    tts_metrics.setdefault("error", str(exc))
+                except Exception as exc:
+                    log.exception("Deterministic Google streaming TTS failed")
+                    yield _sse_event({
+                        "type": "tts_error",
+                        "message": "Google Cloud TTS streaming failed.",
+                    })
+                    metrics = getattr(stream_handle, "metrics", None)
+                    if hasattr(metrics, "as_dict"):
+                        tts_metrics = metrics.as_dict()
+                    tts_metrics.setdefault("error", str(exc))
+
+            timing = dict(metadata.get("timing") or {})
+            timing.update({
+                key: tts_metrics[key]
+                for key in (
+                    "tts_stream_open_ms",
+                    "first_tts_text_sent_ms",
+                    "google_tts_first_audio_ms",
+                    "tts_total_ms",
+                    "audio_chunk_count",
+                    "audio_bytes",
+                    "external_api_calls",
+                    "cache_hit",
+                    "cacheable",
+                )
+                if key in tts_metrics
+            })
+            timing["total_backend_ms"] = round(
+                (time.perf_counter() - request_started) * 1000.0,
+                2,
+            )
+            metadata["timing"] = timing
+            yield _sse_event({"type": "metadata", **metadata})
+            yield _sse_event({"type": "done", **metadata})
+            yield "data: [DONE]\n\n"
             completed = True
         finally:
+            tts_cancel_event.set()
+            if stream_handle is not None:
+                close = getattr(stream_handle, "close", None)
+                if callable(close):
+                    close()
             log_latency_event(
                 "response_complete",
                 session_id=body.session_id,
@@ -4324,7 +4650,15 @@ def agent_stream(body: MessageRequest):
                 first_text_ms=first_text_ms,
             )
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 # ---------------------------------------------------------------------------

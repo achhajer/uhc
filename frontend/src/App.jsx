@@ -14,7 +14,12 @@ import SlotPicker from './components/SlotPicker';
 import BookingConfirmationPrompt from './components/BookingConfirmationPrompt';
 import BookingConfirmationCard from './components/BookingConfirmationCard';
 import PlanSources from './components/PlanSources';
-import { reportClientLatency, selectProvider, selectSlot, sendMessage } from './services/api';
+import {
+  reportClientLatency,
+  selectProvider,
+  selectSlot,
+  streamMessage,
+} from './services/api';
 import { useSpeechRecognition } from './hooks/useSpeechRecognition';
 import { useSpeechSynthesis } from './hooks/useSpeechSynthesis';
 import { displayTranscriptText, isVerificationExchange } from './utils/formatters';
@@ -57,9 +62,16 @@ export default function App() {
   const [actionBusy, setActionBusy] = useState(false);
   const [error, setError] = useState('');
 
-  const { isSpeaking, speak, cancel } = useSpeechSynthesis();
+  const {
+    isSpeaking,
+    speak,
+    cancel,
+    startStreaming,
+    appendStreamingChunk,
+    finishStreaming,
+  } = useSpeechSynthesis();
 
-  const applyResponse = useCallback((data, clientContext = null) => {
+  const applyResponse = useCallback((data, clientContext = null, audioAlreadyStarted = false) => {
     setRagUsed(Boolean(data?.rag_used));
     setSources(Array.isArray(data?.sources) ? data.sources : []);
     const responseAtMs = Date.now();
@@ -94,30 +106,32 @@ export default function App() {
         text: displayTranscriptText(data.reply_text),
         isVerification: isVerificationExchange(data.reply_text),
       }]);
-      speak(data.reply_text, data.audio_content, {
-        sessionId,
-        turnId: data.turn_id,
-        onStart: () => {
-          if (!clientContext?.requestStartedAtMs || !data?.turn_id) return;
-          const audioStartedAtMs = Date.now();
-          reportClientLatency(
-            sessionId,
-            data.turn_id,
-            'request_to_first_audio_ms',
-            audioStartedAtMs - clientContext.requestStartedAtMs,
-            clientContext.inputMode,
-          );
-          if (clientContext.eosAtMs) {
+      if (!audioAlreadyStarted) {
+        speak(data.reply_text, data.audio_content, {
+          sessionId,
+          turnId: data.turn_id,
+          onStart: () => {
+            if (!clientContext?.requestStartedAtMs || !data?.turn_id) return;
+            const audioStartedAtMs = Date.now();
             reportClientLatency(
               sessionId,
               data.turn_id,
-              'eos_to_first_audio_ms',
-              audioStartedAtMs - clientContext.eosAtMs,
+              'request_to_first_audio_ms',
+              audioStartedAtMs - clientContext.requestStartedAtMs,
               clientContext.inputMode,
             );
-          }
-        },
-      });
+            if (clientContext.eosAtMs) {
+              reportClientLatency(
+                sessionId,
+                data.turn_id,
+                'eos_to_first_audio_ms',
+                audioStartedAtMs - clientContext.eosAtMs,
+                clientContext.inputMode,
+              );
+            }
+          },
+        });
+      }
     }
   }, [sessionId, speak]);
 
@@ -136,23 +150,70 @@ export default function App() {
     }]);
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), 90_000);
+    let streamingAudioStarted = false;
+    let streamingAudioSupported = false;
+    let streamedStructuredData;
     try {
-      const data = await sendMessage(
+      const data = await streamMessage(
         sessionId,
         text,
         controller.signal,
+        (event) => {
+          if (event.type === 'status' && event.status === 'tts_streaming') {
+            streamingAudioSupported = startStreaming(event.audio_mime_type || 'audio/ogg; codecs="opus"', {
+              onStart: () => {
+                if (!event.turn_id && !event.turnId) return;
+                const turnId = event.turn_id || event.turnId;
+                const audioStartedAtMs = Date.now();
+                reportClientLatency(
+                  sessionId,
+                  turnId,
+                  'request_to_first_audio_ms',
+                  audioStartedAtMs - requestStartedAtMs,
+                  inputMode,
+                );
+                if (eosAtMs) {
+                  reportClientLatency(
+                    sessionId,
+                    turnId,
+                    'eos_to_first_audio_ms',
+                    audioStartedAtMs - eosAtMs,
+                    inputMode,
+                  );
+                }
+              },
+            });
+          } else if (event.type === 'audio_chunk') {
+            if (streamingAudioSupported) {
+              appendStreamingChunk(event.audio_content);
+              streamingAudioStarted = true;
+            }
+          } else if (event.type === 'structured_data') {
+            streamedStructuredData = event.data;
+          }
+        },
         requestStartedAtMs,
         eosAtMs,
         inputMode,
       );
-      applyResponse(data, { requestStartedAtMs, eosAtMs, inputMode });
+      if (streamingAudioSupported) finishStreaming();
+      if (!data) throw new Error('The benefits service returned an incomplete stream.');
+      applyResponse(
+        {
+          ...data,
+          structured_data: streamedStructuredData ?? data.structured_data,
+        },
+        { requestStartedAtMs, eosAtMs, inputMode },
+        streamingAudioStarted,
+      );
     } catch (requestError) {
+      cancel();
       setError(requestError.message || 'The request could not be completed. Please try again.');
     } finally {
       window.clearTimeout(timeout);
       setIsProcessing(false);
     }
-  }, [applyResponse, isProcessing, sessionId]);
+  }, [appendStreamingChunk, applyResponse, cancel, finishStreaming, isProcessing, sessionId, startStreaming]);
 
   // A completed voice transcript is submitted immediately. There is no
   // transcript approval step, including for the final spoken "yes".

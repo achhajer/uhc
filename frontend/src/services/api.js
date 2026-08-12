@@ -68,6 +68,94 @@ export function sendMessage(
   });
 }
 
+export async function streamMessage(
+  sessionId,
+  text,
+  signal,
+  onEvent,
+  clientStartedAtMs = Date.now(),
+  clientEosAtMs = null,
+  clientInputMode = 'typed',
+) {
+  let response;
+  try {
+    response = await fetch(`${BACKEND_URL}/agent/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        session_id: sessionId,
+        text,
+        client_started_at_ms: clientStartedAtMs,
+        client_eos_at_ms: clientEosAtMs,
+        client_input_mode: clientInputMode,
+        client_timezone: getClientTimezone(),
+      }),
+      signal,
+    });
+  } catch (error) {
+    if (error?.name === 'AbortError') throw error;
+    throw new ApiError('I could not reach the benefits service. Please try again.', 'DATABASE_ERROR');
+  }
+
+  if (!response.ok) {
+    let payload = null;
+    try {
+      payload = await response.json();
+    } catch {
+      payload = null;
+    }
+    const error = payload?.error || {};
+    throw new ApiError(
+      error.message || 'The request could not be completed. Please try again.',
+      error.code || 'REQUEST_FAILED',
+      response.status,
+    );
+  }
+
+  if (!response.body) {
+    throw new ApiError('The benefits service returned an empty stream.', 'REQUEST_FAILED');
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let finalEvent = null;
+
+  const consumeFrame = (frame) => {
+    const data = frame
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith('data:'))
+      .map((line) => line.slice(5).trimStart())
+      .join('\n');
+    if (!data || data === '[DONE]') return;
+    let event;
+    try {
+      event = JSON.parse(data);
+    } catch {
+      return;
+    }
+    onEvent?.(event);
+    if (event.type === 'done') finalEvent = event;
+    if (event.type === 'error') {
+      throw new ApiError(event.message || 'The agent could not complete this response.');
+    }
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+    let separatorIndex;
+    while ((separatorIndex = buffer.search(/\r?\n\r?\n/)) >= 0) {
+      const frame = buffer.slice(0, separatorIndex);
+      buffer = buffer.slice(separatorIndex).replace(/^\r?\n\r?\n/, '');
+      consumeFrame(frame);
+    }
+    if (done) break;
+  }
+  if (buffer.trim()) consumeFrame(buffer);
+  return finalEvent;
+}
+
 export function synthesizeSpeech(text, sessionId = null, turnId = null, signal) {
   return request('/agent/tts', {
     method: 'POST',
