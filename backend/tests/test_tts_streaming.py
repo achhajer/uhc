@@ -281,10 +281,14 @@ def test_model_sse_forwards_google_audio_chunks_before_done():
         b"audio:First sentence. ",
         b"audio:Second sentence.",
     ]
+    assert all(event["turn_id"] == "turn-tts-model" for event in audio_events)
+    assert audio_events[0]["server_audio_created_ms"] >= 0.0
+    assert audio_events[0]["server_audio_created_at_ms"] > 0
     done = events[done_index]
     assert done["timing"]["tts_stream_open_ms"] >= 0.0
     assert done["timing"]["first_tts_text_sent_ms"] >= 0.0
     assert done["timing"]["google_tts_first_audio_ms"] >= 0.0
+    assert done["timing"]["first_audio_chunk_created_ms"] >= 0.0
     assert done["timing"]["tts_total_ms"] >= 0.0
     assert done["timing"]["audio_chunk_count"] == 2
     assert done["timing"]["audio_bytes"] > 0

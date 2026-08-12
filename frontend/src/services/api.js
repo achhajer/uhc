@@ -121,7 +121,7 @@ export async function streamMessage(
   let buffer = '';
   let finalEvent = null;
 
-  const consumeFrame = (frame) => {
+  const consumeFrame = async (frame) => {
     const data = frame
       .split(/\r?\n/)
       .filter((line) => line.startsWith('data:'))
@@ -134,7 +134,10 @@ export async function streamMessage(
     } catch {
       return;
     }
-    onEvent?.(event);
+    // Audio callbacks may wait for MediaSource capacity. Awaiting here stops
+    // the fetch reader at the high-water mark and applies network backpressure
+    // instead of accumulating decoded audio in browser memory.
+    await onEvent?.(event);
     if (event.type === 'done') finalEvent = event;
     if (event.type === 'error') {
       throw new ApiError(event.message || 'The agent could not complete this response.');
@@ -148,11 +151,11 @@ export async function streamMessage(
     while ((separatorIndex = buffer.search(/\r?\n\r?\n/)) >= 0) {
       const frame = buffer.slice(0, separatorIndex);
       buffer = buffer.slice(separatorIndex).replace(/^\r?\n\r?\n/, '');
-      consumeFrame(frame);
+      await consumeFrame(frame);
     }
     if (done) break;
   }
-  if (buffer.trim()) consumeFrame(buffer);
+  if (buffer.trim()) await consumeFrame(buffer);
   return finalEvent;
 }
 

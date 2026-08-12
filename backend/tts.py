@@ -259,6 +259,7 @@ class StreamingTTSMetrics:
     tts_stream_open_ms: float = 0.0
     first_tts_text_sent_ms: float = 0.0
     google_tts_first_audio_ms: float = 0.0
+    first_audio_chunk_created_ms: float = 0.0
     tts_total_ms: float = 0.0
     audio_chunk_count: int = 0
     audio_bytes: int = 0
@@ -275,6 +276,10 @@ class StreamingTTSMetrics:
             "tts_stream_open_ms": round(self.tts_stream_open_ms, 2),
             "first_tts_text_sent_ms": round(self.first_tts_text_sent_ms, 2),
             "google_tts_first_audio_ms": round(self.google_tts_first_audio_ms, 2),
+            "first_audio_chunk_created_ms": round(
+                self.first_audio_chunk_created_ms,
+                2,
+            ),
             "tts_total_ms": round(self.tts_total_ms, 2),
             "audio_chunk_count": self.audio_chunk_count,
             "audio_bytes": self.audio_bytes,
@@ -383,6 +388,9 @@ class _GoogleStreamingAudioIterator(Iterator[bytes]):
                 continue
             if self.metrics.google_tts_first_audio_ms == 0.0:
                 self.metrics.google_tts_first_audio_ms = self._elapsed_from_timeline()
+                self.metrics.first_audio_chunk_created_ms = (
+                    self.metrics.google_tts_first_audio_ms
+                )
             self.metrics.audio_chunk_count += 1
             self.metrics.audio_bytes += len(chunk)
             yield chunk
@@ -481,6 +489,9 @@ class _GoogleStreamingAudioIterator(Iterator[bytes]):
                     continue
                 if self.metrics.google_tts_first_audio_ms == 0.0:
                     self.metrics.google_tts_first_audio_ms = self._elapsed_from_timeline()
+                    self.metrics.first_audio_chunk_created_ms = (
+                        self.metrics.google_tts_first_audio_ms
+                    )
                 self.metrics.audio_chunk_count += 1
                 self.metrics.audio_bytes += len(audio)
                 if cacheable:

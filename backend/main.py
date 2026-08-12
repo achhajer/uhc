@@ -2625,6 +2625,8 @@ def _stream_model_route_response(
         def tts_worker() -> None:
             nonlocal tts_metrics
             stream_handle: Any | None = None
+            first_audio_chunk_created_ms: float | None = None
+            first_audio_chunk_created_at_ms: int | None = None
             try:
                 event_queue.put((
                     "event",
@@ -2632,6 +2634,7 @@ def _stream_model_route_response(
                         "type": "status",
                         "status": "tts_streaming",
                         "turn_id": stream_turn_id,
+                        "audio_transport": "sse_base64",
                         "audio_encoding": get_streaming_audio_encoding(),
                         "audio_mime_type": get_streaming_audio_mime_type(),
                     },
@@ -2647,14 +2650,31 @@ def _stream_model_route_response(
                         break
                     if not audio_chunk:
                         continue
+                    if first_audio_chunk_created_ms is None:
+                        first_audio_chunk_created_ms = round(
+                            (time.perf_counter() - request_started) * 1000.0,
+                            2,
+                        )
+                        first_audio_chunk_created_at_ms = int(time.time() * 1000)
+                        log_latency_event(
+                            "first_audio_chunk_created",
+                            session_id=body.session_id,
+                            turn_id=stream_turn_id,
+                            duration_ms=first_audio_chunk_created_ms,
+                            status="success",
+                            path="stream",
+                        )
                     event_queue.put((
                         "event",
                         {
                             "type": "audio_chunk",
+                            "turn_id": stream_turn_id,
                             "audio_content": base64.b64encode(audio_chunk).decode("ascii"),
                             "audio_encoding": get_streaming_audio_encoding(),
                             "audio_mime_type": get_streaming_audio_mime_type(),
                             "chunk_index": chunk_index,
+                            "server_audio_created_ms": first_audio_chunk_created_ms,
+                            "server_audio_created_at_ms": first_audio_chunk_created_at_ms,
                         },
                     ))
                 metrics = getattr(stream_handle, "metrics", None)
@@ -2662,6 +2682,13 @@ def _stream_model_route_response(
                     tts_metrics = metrics.as_dict()
                 elif isinstance(metrics, dict):
                     tts_metrics = dict(metrics)
+                if first_audio_chunk_created_ms is not None:
+                    tts_metrics["first_audio_chunk_created_ms"] = (
+                        first_audio_chunk_created_ms
+                    )
+                    tts_metrics["server_audio_created_at_ms"] = (
+                        first_audio_chunk_created_at_ms
+                    )
                 if tts_metrics.get("first_tts_text_sent_ms", 0.0):
                     log_latency_event(
                         "phrase_sent_to_google",
@@ -3127,6 +3154,8 @@ def _stream_model_route_response(
                     "tts_stream_open_ms",
                     "first_tts_text_sent_ms",
                     "google_tts_first_audio_ms",
+                    "first_audio_chunk_created_ms",
+                    "server_audio_created_at_ms",
                     "tts_total_ms",
                     "audio_chunk_count",
                     "audio_bytes",
@@ -3243,6 +3272,10 @@ _CLIENT_LATENCY_METRICS = frozenset(
         "eos_to_first_text_ms",
         "request_to_first_audio_ms",
         "eos_to_first_audio_ms",
+        "request_to_first_audio_chunk_received_ms",
+        "eos_to_first_audio_chunk_received_ms",
+        "request_to_playback_start_ms",
+        "eos_to_playback_start_ms",
     }
 )
 
@@ -3297,6 +3330,10 @@ def agent_analytics():
         "retrieval": latency_distribution([]),
         "eos_to_first_text": latency_distribution([]),
         "eos_to_first_audio": latency_distribution([]),
+        "request_to_first_audio_chunk_received": latency_distribution([]),
+        "eos_to_first_audio_chunk_received": latency_distribution([]),
+        "request_to_playback_start": latency_distribution([]),
+        "eos_to_playback_start": latency_distribution([]),
     }
     if not os.path.exists(ANALYTICS_LOG_PATH):
         return {
@@ -3316,6 +3353,10 @@ def agent_analytics():
     cache_observations: list[bool] = []
     eos_to_first_text_values: list[float] = []
     eos_to_first_audio_values: list[float] = []
+    request_to_first_audio_chunk_received_values: list[float] = []
+    eos_to_first_audio_chunk_received_values: list[float] = []
+    request_to_playback_start_values: list[float] = []
+    eos_to_playback_start_values: list[float] = []
     low_confidence_count = 0
     rag_failure_count = 0
     
@@ -3366,6 +3407,14 @@ def agent_analytics():
                             eos_to_first_text_values.append(duration)
                         elif metric == "eos_to_first_audio_ms":
                             eos_to_first_audio_values.append(duration)
+                        elif metric == "request_to_first_audio_chunk_received_ms":
+                            request_to_first_audio_chunk_received_values.append(duration)
+                        elif metric == "eos_to_first_audio_chunk_received_ms":
+                            eos_to_first_audio_chunk_received_values.append(duration)
+                        elif metric == "request_to_playback_start_ms":
+                            request_to_playback_start_values.append(duration)
+                        elif metric == "eos_to_playback_start_ms":
+                            eos_to_playback_start_values.append(duration)
                 except json.JSONDecodeError:
                     continue
     except Exception as exc:
@@ -3403,6 +3452,16 @@ def agent_analytics():
         "retrieval": latency_distribution(retrieval_values),
         "eos_to_first_text": latency_distribution(eos_to_first_text_values),
         "eos_to_first_audio": latency_distribution(eos_to_first_audio_values),
+        "request_to_first_audio_chunk_received": latency_distribution(
+            request_to_first_audio_chunk_received_values
+        ),
+        "eos_to_first_audio_chunk_received": latency_distribution(
+            eos_to_first_audio_chunk_received_values
+        ),
+        "request_to_playback_start": latency_distribution(
+            request_to_playback_start_values
+        ),
+        "eos_to_playback_start": latency_distribution(eos_to_playback_start_values),
     }
 
     return {
@@ -4809,6 +4868,8 @@ def agent_stream(body: MessageRequest):
         stream_handle: Any | None = None
         first_audio_delivered_ms: float | None = None
         eos_to_first_audio_ms: float | None = None
+        first_audio_chunk_created_ms: float | None = None
+        first_audio_chunk_created_at_ms: int | None = None
         try:
             yield from events
             tts_metrics: dict[str, Any] = {}
@@ -4817,6 +4878,7 @@ def agent_stream(body: MessageRequest):
                     "type": "status",
                     "status": "tts_streaming",
                     "turn_id": stream_turn_id,
+                    "audio_transport": "sse_base64",
                     "audio_encoding": get_streaming_audio_encoding(),
                     "audio_mime_type": get_streaming_audio_mime_type(),
                 })
@@ -4831,6 +4893,20 @@ def agent_stream(body: MessageRequest):
                             break
                         if not audio_chunk:
                             continue
+                        if first_audio_chunk_created_ms is None:
+                            first_audio_chunk_created_ms = round(
+                                (time.perf_counter() - request_started) * 1000.0,
+                                2,
+                            )
+                            first_audio_chunk_created_at_ms = int(time.time() * 1000)
+                            log_latency_event(
+                                "first_audio_chunk_created",
+                                session_id=body.session_id,
+                                turn_id=stream_turn_id,
+                                duration_ms=first_audio_chunk_created_ms,
+                                status="success",
+                                path="stream",
+                            )
                         if first_audio_delivered_ms is None:
                             first_audio_delivered_ms = round(
                                 (time.perf_counter() - request_started) * 1000.0,
@@ -4848,16 +4924,26 @@ def agent_stream(body: MessageRequest):
                             )
                         yield _sse_event({
                             "type": "audio_chunk",
+                            "turn_id": stream_turn_id,
                             "audio_content": base64.b64encode(audio_chunk).decode("ascii"),
                             "audio_encoding": get_streaming_audio_encoding(),
                             "audio_mime_type": get_streaming_audio_mime_type(),
                             "chunk_index": chunk_index,
+                            "server_audio_created_ms": first_audio_chunk_created_ms,
+                            "server_audio_created_at_ms": first_audio_chunk_created_at_ms,
                         })
                     metrics = getattr(stream_handle, "metrics", None)
                     if hasattr(metrics, "as_dict"):
                         tts_metrics = metrics.as_dict()
                     elif isinstance(metrics, dict):
                         tts_metrics = dict(metrics)
+                    if first_audio_chunk_created_ms is not None:
+                        tts_metrics["first_audio_chunk_created_ms"] = (
+                            first_audio_chunk_created_ms
+                        )
+                        tts_metrics["server_audio_created_at_ms"] = (
+                            first_audio_chunk_created_at_ms
+                        )
                 except GoogleStreamingTTSError as exc:
                     log.warning("Google streaming TTS unavailable: %s", exc)
                     yield _sse_event({
@@ -4886,6 +4972,8 @@ def agent_stream(body: MessageRequest):
                     "tts_stream_open_ms",
                     "first_tts_text_sent_ms",
                     "google_tts_first_audio_ms",
+                    "first_audio_chunk_created_ms",
+                    "server_audio_created_at_ms",
                     "tts_total_ms",
                     "audio_chunk_count",
                     "audio_bytes",

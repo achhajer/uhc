@@ -71,6 +71,28 @@ def test_client_latency_endpoint_accepts_only_supported_metrics():
     assert captured[0][1]["duration_ms"] == 842.5
 
 
+def test_client_audio_delivery_metrics_are_supported():
+    metrics = [
+        "request_to_first_audio_chunk_received_ms",
+        "eos_to_first_audio_chunk_received_ms",
+        "request_to_playback_start_ms",
+        "eos_to_playback_start_ms",
+    ]
+    client = TestClient(main.app)
+    for metric in metrics:
+        response = client.post(
+            "/agent/analytics/latency",
+            json={
+                "session_id": "phase9-audio-metrics",
+                "turn_id": "turn-audio-metrics",
+                "metric": metric,
+                "duration_ms": 12.5,
+                "input_mode": "voice",
+            },
+        )
+        assert response.status_code == 200
+
+
 def test_stream_emits_phase9_events_and_preserves_legacy_events():
     session_id = "phase9-stream"
     save_session_state(AgentSessionState(
