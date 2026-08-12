@@ -42,6 +42,7 @@ def _ordinal_choice(text: str) -> int | None:
         r"\b(?:number|option|choice|provider|doctor)\s+(\d+)\b",
         r"\b(?:number|option|choice|provider|doctor)\s+(first|one|second|two|third|three|fourth|four|fifth|five)\b",
         r"\b(first|one|second|two|third|three|fourth|four|fifth|five)\s+(?:one|provider|doctor)\b",
+        r"\b(first|one|second|two|third|three|fourth|four|fifth|five)\s+optum\s+(?:one|provider|doctor)\b",
         r"^(?:the\s+)?(first|one|second|two|third|three|fourth|four|fifth|five)(?:\s+one)?$",
     )
     for pattern in patterns:
@@ -64,6 +65,19 @@ def resolve_provider_choice(
     normalized_text = normalize_provider_text(text)
     if not normalized_text:
         return None
+
+    # The seeded provider search is ordered Optum-first, but honor the spoken
+    # qualifier explicitly as well so this remains correct for any provider
+    # ordering returned by a future database query.
+    if re.search(
+        r"\b(?:first|earliest)\s+optum\s+(?:one|provider|doctor)\b",
+        normalized_text,
+    ):
+        optum_matches = [
+            provider for provider in providers if provider.get("is_optum") is True
+        ]
+        if optum_matches:
+            return dict(optum_matches[0])
 
     name_matches = []
     for provider in providers:

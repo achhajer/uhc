@@ -248,6 +248,7 @@ def test_structured_coverage_turn_does_not_call_retrieval():
         )
     )
     calls = []
+    agent_calls = []
 
     def forbidden_retrieval(**_kwargs):
         calls.append(True)
@@ -263,11 +264,17 @@ def test_structured_coverage_turn_does_not_call_retrieval():
             "description": "MRI knee without contrast",
             "matched_alias": "knee MRI",
         }),
-        patched(main, "_run_agent_turn", lambda *_args, **_kwargs: (
-            "The structured coverage result is ready.",
-            [],
-            {"llm_ms": 0.0, "tool_ms": 0.0},
-        )),
+        patched(main, "_run_agent_turn", lambda *_args, **_kwargs: agent_calls.append(True)),
+        patched(main, "_get_member_profile", lambda _member_id: {"plan_id": 3}),
+        patched(main, "_check_coverage", lambda _plan_id, _code: {
+            "procedure_code": "CPT-73721",
+            "description": "MRI knee without contrast",
+            "is_covered": True,
+            "requires_preauth": True,
+            "cost_sharing_type": "coinsurance",
+            "coinsurance_pct": 10.0,
+            "copay_amount": None,
+        }),
         patched(main, "_persist_session_state", lambda *_args: None),
         patched(main, "synthesize_speech", lambda _text: None),
     ):
@@ -279,7 +286,8 @@ def test_structured_coverage_turn_does_not_call_retrieval():
             BackgroundTasks(),
         )
 
-    assert response.reply_text.startswith("The structured coverage")
+    assert response.reply_text.startswith("Yes, MRI knee without contrast is covered")
+    assert agent_calls == []
     assert calls == []
 
 

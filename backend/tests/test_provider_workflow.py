@@ -65,6 +65,7 @@ PROVIDERS = [
 def test_provider_choice_requires_name_or_ordinal():
     assert resolve_provider_choice("Dr. Robert Chen", PROVIDERS)["provider_id"] == 101
     assert resolve_provider_choice("the second one", PROVIDERS)["provider_id"] == 102
+    assert resolve_provider_choice("Book with the first Optum provider", list(reversed(PROVIDERS)))["provider_id"] == 101
     assert resolve_provider_choice("Which one would you like?", PROVIDERS) is None
 
 
@@ -195,6 +196,69 @@ def test_explicit_typed_provider_name_advances_to_slots():
     assert response.session_state["selected_provider_name"] == "Dr. Robert Chen", response.session_state
 
 
+def test_explicit_spoken_time_keeps_selected_provider_and_stages_booking():
+    session_id = "provider-time-follow-up"
+    save_session_state(AgentSessionState(
+        session_id=session_id,
+        authenticated=True,
+        member_id=17,
+        auth_stage="complete",
+        current_step="choose_provider",
+        provider_options=PROVIDERS,
+        specialty="Cardiology",
+        city="Phoenix",
+    ))
+    slot = {
+        "slot_id": 9001,
+        "datetime": "2026-08-13T14:00:00Z",
+        "datetime_display": "Thu Aug 13 at 7:30 PM",
+        "is_booked": False,
+    }
+
+    def fail_model(*_args, **_kwargs):
+        raise AssertionError("an explicit time choice must not restart provider search")
+
+    with (
+        patched(main, "_get_or_create_db_session", lambda _sid: 1),
+        patched(main, "_get_provider", lambda _provider_id: {
+            **PROVIDERS[0], "in_network": True,
+        }),
+        patched(main, "_get_available_slots", lambda _provider_id: [dict(slot)]),
+        patched(main, "_get_available_slot", lambda _slot_id, provider_id=None: {
+            **slot, "provider_id": provider_id,
+        }),
+        patched(main, "_run_agent_turn", fail_model),
+        patched(main, "_persist_session_state", lambda *_args: None),
+        patched(main, "synthesize_speech", lambda _text: None),
+    ):
+        provider_response = main.agent_message(
+            main.MessageRequest(
+                session_id=session_id,
+                text="Dr. Robert Chen",
+                client_timezone="Asia/Calcutta",
+            ),
+            BackgroundTasks(),
+        )
+        response = main.agent_message(
+            main.MessageRequest(
+                session_id=session_id,
+                text="I will choose 13th August at 7:30 PM.",
+                client_timezone="Asia/Calcutta",
+            ),
+            BackgroundTasks(),
+        )
+
+    assert provider_response.session_state["selected_provider_id"] == 101
+    assert response.intent == "booking_request"
+    assert response.structured_data["type"] == "book_appointment"
+    assert response.structured_data["data"]["status"] == "confirmation_required"
+    assert response.session_state["selected_provider_id"] == 101
+    assert response.session_state["selected_slot_id"] == 9001
+    assert response.session_state["pending_booking"] is True
+    assert response.session_state["current_step"] == "confirm"
+    assert "7:30 PM" in response.reply_text
+
+
 def test_explicit_provider_name_in_initial_request_is_respected():
     session_id = "provider-initial-choice"
     save_session_state(AgentSessionState(
@@ -249,6 +313,7 @@ def run_all() -> int:
         test_agent_tools_block_model_side_provider_advance,
         test_message_replaces_model_auto_progression_with_provider_prompt,
         test_explicit_typed_provider_name_advances_to_slots,
+        test_explicit_spoken_time_keeps_selected_provider_and_stages_booking,
         test_explicit_provider_name_in_initial_request_is_respected,
     ]
     failures = []

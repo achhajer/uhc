@@ -1,5 +1,13 @@
 const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || 'http://localhost:8000';
 
+function getClientTimezone() {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  } catch {
+    return 'UTC';
+  }
+}
+
 export class ApiError extends Error {
   constructor(message, code = 'REQUEST_FAILED', status = 0) {
     super(message);
@@ -54,6 +62,19 @@ export function sendMessage(
       client_started_at_ms: clientStartedAtMs,
       client_eos_at_ms: clientEosAtMs,
       client_input_mode: clientInputMode,
+      client_timezone: getClientTimezone(),
+    }),
+    signal,
+  });
+}
+
+export function synthesizeSpeech(text, sessionId = null, turnId = null, signal) {
+  return request('/agent/tts', {
+    method: 'POST',
+    body: JSON.stringify({
+      text,
+      session_id: sessionId,
+      turn_id: turnId,
     }),
     signal,
   });
@@ -91,35 +112,52 @@ export function reportClientLatency(
 export function selectProvider(sessionId, providerId) {
   return request('/agent/action/select-provider', {
     method: 'POST',
-    body: JSON.stringify({ session_id: sessionId, provider_id: providerId }),
+    body: JSON.stringify({
+      session_id: sessionId,
+      provider_id: providerId,
+      client_timezone: getClientTimezone(),
+    }),
   });
 }
 
 export function selectSlot(sessionId, slotId) {
   return request('/agent/action/select-slot', {
     method: 'POST',
-    body: JSON.stringify({ session_id: sessionId, slot_id: slotId }),
+    body: JSON.stringify({
+      session_id: sessionId,
+      slot_id: slotId,
+      client_timezone: getClientTimezone(),
+    }),
   });
 }
 
 export function confirmBooking(sessionId) {
   return request('/agent/action/confirm-booking', {
     method: 'POST',
-    body: JSON.stringify({ session_id: sessionId }),
+    body: JSON.stringify({
+      session_id: sessionId,
+      client_timezone: getClientTimezone(),
+    }),
   });
 }
 
 export function changeTime(sessionId) {
   return request('/agent/action/change-time', {
     method: 'POST',
-    body: JSON.stringify({ session_id: sessionId }),
+    body: JSON.stringify({
+      session_id: sessionId,
+      client_timezone: getClientTimezone(),
+    }),
   });
 }
 
 export function cancelBooking(sessionId) {
   return request('/agent/action/cancel-booking', {
     method: 'POST',
-    body: JSON.stringify({ session_id: sessionId }),
+    body: JSON.stringify({
+      session_id: sessionId,
+      client_timezone: getClientTimezone(),
+    }),
   });
 }
 

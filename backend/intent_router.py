@@ -54,6 +54,33 @@ def _normalize(text: str) -> str:
     return re.sub(r"\s+", " ", normalized).strip()
 
 
+_SIMPLE_GREETING_PHRASES = frozenset(
+    {
+        "hi",
+        "hii",
+        "hiii",
+        "hello",
+        "hey",
+        "hey there",
+        "hi there",
+        "hello there",
+        "good morning",
+        "good afternoon",
+        "good evening",
+    }
+)
+
+
+def is_simple_greeting(text: str) -> bool:
+    """Return true only for a greeting with no substantive request.
+
+    These turns are safe to answer from a template.  Keeping the matcher
+    narrow prevents requests such as ``hi, is my MRI covered?`` from skipping
+    the normal authentication and benefits workflow.
+    """
+    return _normalize(text) in _SIMPLE_GREETING_PHRASES
+
+
 def _has_any(text: str, phrases: tuple[str, ...]) -> bool:
     return any(phrase in text for phrase in phrases)
 
@@ -98,6 +125,26 @@ def route_intent(text: str, state: AgentSessionState) -> IntentDecision:
         return _decision("auth", 1.0, "member is not authenticated")
 
     if state.pending_procedure_clarification:
+        # A new plan-document question supersedes an unanswered procedure
+        # clarification.  Otherwise a question such as "do I need a referral"
+        # gets trapped in the previous generic-MRI flow and asks for a body
+        # part instead of routing to plan knowledge.
+        if _has_any(
+            normalized,
+            (
+                "referral",
+                "prior authorization",
+                "preauthorization",
+                "pre authorization",
+                "pre auth",
+                "excluded",
+                "exclusion",
+                "network rule",
+                "site of service",
+                "plan says",
+            ),
+        ):
+            return _decision("insurance_explanation", 0.92, "new plan-knowledge question")
         pending_intent = state.pending_procedure_intent
         if pending_intent not in {"coverage_check", "cost_estimate"}:
             pending_intent = "coverage_check"

@@ -73,7 +73,12 @@ def test_client_latency_endpoint_accepts_only_supported_metrics():
 
 def test_stream_emits_phase9_events_and_preserves_legacy_events():
     session_id = "phase9-stream"
-    save_session_state(AgentSessionState(session_id=session_id))
+    save_session_state(AgentSessionState(
+        session_id=session_id,
+        authenticated=True,
+        member_id=17,
+        auth_stage="complete",
+    ))
     events = []
 
     with (
@@ -90,7 +95,7 @@ def test_stream_emits_phase9_events_and_preserves_legacy_events():
             "/agent/stream",
             json={
                 "session_id": session_id,
-                "text": "Hello",
+                "text": "Tell me about my benefits",
                 "client_input_mode": "typed",
             },
         )

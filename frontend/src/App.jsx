@@ -95,6 +95,8 @@ export default function App() {
         isVerification: isVerificationExchange(data.reply_text),
       }]);
       speak(data.reply_text, data.audio_content, {
+        sessionId,
+        turnId: data.turn_id,
         onStart: () => {
           if (!clientContext?.requestStartedAtMs || !data?.turn_id) return;
           const audioStartedAtMs = Date.now();

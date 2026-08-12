@@ -330,7 +330,12 @@ def test_confirmed_booking_endpoint_calls_booking_once():
 
 
 def test_stream_endpoint_uses_three_value_agent_result():
-    save_session_state(AgentSessionState(session_id="stream-test"))
+    save_session_state(AgentSessionState(
+        session_id="stream-test",
+        authenticated=True,
+        member_id=17,
+        auth_stage="complete",
+    ))
     original_get = main._get_or_create_db_session
     original_run = main._run_agent_turn
     original_persist = main._persist_session_state
@@ -340,7 +345,7 @@ def test_stream_endpoint_uses_three_value_agent_result():
     try:
         response = TestClient(main.app).post(
             "/agent/stream",
-            json={"session_id": "stream-test", "text": "Hello"},
+            json={"session_id": "stream-test", "text": "Tell me about my benefits"},
         )
     finally:
         main._get_or_create_db_session = original_get

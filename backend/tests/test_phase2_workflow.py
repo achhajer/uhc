@@ -71,6 +71,14 @@ def test_router_uses_deterministic_rules_and_pending_state():
     assert route_intent("Yes", pending).intent == "booking_confirmation"
     assert route_intent("Change that time", pending).intent == "booking_change"
 
+    procedure_pending = authenticated.model_copy(
+        update={"pending_procedure_clarification": True}
+    )
+    assert route_intent(
+        "Does my plan require a referral to see a specialist?",
+        procedure_pending,
+    ).intent == "insurance_explanation"
+
 
 def test_state_transitions_from_auth_and_coverage_tools():
     state = AgentSessionState(session_id="phase2-transition")

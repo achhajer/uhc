@@ -119,6 +119,38 @@ def test_slot_selection_creates_pending_booking_but_does_not_insert():
     assert response.ui_actions == []
 
 
+def test_slot_selection_uses_client_timezone_for_confirmation_text():
+    session_id = "phase4-slot-timezone"
+    authenticated_state(
+        session_id,
+        selected_provider_id=53,
+        selected_provider_name="Dr. Robert Chen",
+        procedure_code="CPT-99213",
+    )
+
+    with (
+        patched(main, "_get_or_create_db_session", lambda _sid: 1),
+        patched(main, "_get_available_slot", lambda _slot_id, provider_id=None: {
+            "slot_id": 1827,
+            "provider_id": provider_id,
+            "datetime": "2026-08-12T16:00:00Z",
+            "datetime_display": "Wed Aug 12 at 4 PM",
+            "is_booked": False,
+        }),
+        patched(main, "_persist_session_state", lambda *_args: None),
+    ):
+        response = main.select_slot_action(
+            main.SlotActionRequest(
+                session_id=session_id,
+                slot_id=1827,
+                client_timezone="Asia/Calcutta",
+            )
+        )
+
+    assert "Wed Aug 12 at 9:30 PM" in response.reply_text
+    assert response.session_state["selected_slot_datetime"] == "2026-08-12T16:00:00Z"
+
+
 def test_confirm_action_inserts_only_after_deterministic_confirmation():
     session_id = "phase4-confirm"
     authenticated_state(
@@ -184,6 +216,7 @@ def run_all() -> int:
     tests = [
         test_provider_selection_returns_fresh_slots_without_booking,
         test_slot_selection_creates_pending_booking_but_does_not_insert,
+        test_slot_selection_uses_client_timezone_for_confirmation_text,
         test_confirm_action_inserts_only_after_deterministic_confirmation,
         test_confirm_action_rejects_without_pending_selection,
     ]

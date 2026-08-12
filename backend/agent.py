@@ -17,6 +17,8 @@ from __future__ import annotations
 import json
 import os
 import time
+from contextvars import ContextVar
+from typing import Any, Callable
 
 try:
     from dotenv import load_dotenv
@@ -47,6 +49,23 @@ from booking_guard import (
 from logger import active_session_id, log_latency_event
 from session_state import get_session_state, save_session_state
 from rag.retriever import RagError, retrieve_plan_context
+
+
+# The model may propose a member_id in a tool call, but authenticated identity
+# is owned by the application. main.py binds this context before running a
+# post-auth graph turn so member-scoped tools cannot be redirected to another
+# (or nonexistent) member by model-generated arguments.
+active_member_id: ContextVar[int | None] = ContextVar(
+    "active_member_id",
+    default=None,
+)
+
+
+def _bound_member_id(requested_member_id: int) -> int:
+    authenticated_member_id = active_member_id.get()
+    if authenticated_member_id is not None:
+        return int(authenticated_member_id)
+    return int(requested_member_id)
 
 # ---------------------------------------------------------------------------
 # Import verified Phase-2 tool functions -- do NOT rewrite them here.
@@ -101,7 +120,7 @@ def get_member_profile(member_id: int) -> dict:
     Args:
         member_id: The member's integer ID.
     """
-    return _get_member_profile(member_id)
+    return _get_member_profile(_bound_member_id(member_id))
 
 
 @tool
@@ -182,7 +201,11 @@ def estimate_cost(
         procedure_code: CPT code string.
         estimated_total_cost: Typical billed amount for this procedure (float).
     """
-    return _estimate_cost(member_id, procedure_code, estimated_total_cost)
+    return _estimate_cost(
+        _bound_member_id(member_id),
+        procedure_code,
+        estimated_total_cost,
+    )
 
 
 @tool
@@ -292,6 +315,7 @@ def book_appointment(
     # The model can request a booking, but it cannot authorize the transaction.
     # The HTTP layer handles explicit confirmation deterministically; this
     # wrapper is the second line of defense for any direct LLM tool attempt.
+    member_id = _bound_member_id(member_id)
     session_id = active_session_id.get()
     if session_id:
         state = get_session_state(session_id)
@@ -403,13 +427,11 @@ You are a concise, helpful UnitedHealthcare benefits voice assistant.
 Output ONLY plain text — no asterisks, no markdown, no bullet symbols. Responses are read aloud by TTS; any asterisk is spoken as "asterisk".
 Keep every reply to 1-2 short sentences. Never use filler or closing pleasantries.
 
-AUTHENTICATION:
-1. Start every session unauthenticated. Greet briefly, ask for last 4 SSN digits, then (separately) birth year, then call authenticate_member.
-2. Do not call any other tool until authenticate_member returns authenticated: true.
-3. If authenticated: false and locked: false — apologize and ask them to retry from their last 4 SSN digits.
-4. If locked: true — tell the member you cannot verify them and offer a live representative. Do not retry.
-5. Never ask for a full SSN or full date of birth. If the member volunteers more, do not repeat it.
-6. Once authenticated, greet them by name and continue naturally.
+POST-AUTH OVERRIDE:
+The application uses this graph only after the member is verified. Never ask
+for SSN, birth year, or other verification details again, and never call
+authenticate_member. If the member asks about verification, say that their
+membership is already verified and continue with the request.
 
 NON-NEGOTIABLE:
 1. Never state a copay, dollar amount, provider name, or slot unless it came from a tool call this turn.
@@ -450,12 +472,28 @@ gemini_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"
 gemini_model_name = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 gemini_llm = None
 if gemini_key and ChatGoogleGenerativeAI:
+    try:
+        gemini_request_timeout = max(
+            10.0, float(os.environ.get("GEMINI_REQUEST_TIMEOUT_SEC", "10"))
+        )
+    except ValueError:
+        gemini_request_timeout = 10.0
+    try:
+        gemini_retries = max(0, int(os.environ.get("GEMINI_RETRIES", "0")))
+    except ValueError:
+        gemini_retries = 0
     _gemini_kwargs: dict = {
         "model": gemini_model_name,
         "max_output_tokens": 150,   # P0.5: 1-2 spoken sentences ≈ 30-60 tokens; 150 is safe headroom
         "temperature": 0,           # P0.5: deterministic tool-call decisions
         "google_api_key": gemini_key,
+        "request_timeout": gemini_request_timeout,
+        "retries": gemini_retries,
     }
+    if "3.5" in gemini_model_name:
+        thinking_level = os.environ.get("GEMINI_THINKING_LEVEL", "minimal").strip().lower()
+        if thinking_level in {"minimal", "low", "medium", "high"}:
+            _gemini_kwargs["thinking_level"] = thinking_level
     if "2.5" in gemini_model_name and "lite" not in gemini_model_name:
         _gemini_kwargs["thinking_budget"] = 0
     gemini_llm = ChatGoogleGenerativeAI(**_gemini_kwargs)
@@ -475,7 +513,7 @@ if os.environ.get("GROQ_API_KEY") and ChatGroq:
 # --- Active LLM Selection ---
 # Deterministic routes and UI actions avoid the model when a model is not
 # needed. For conversational turns, provider choice remains environment based.
-llm_provider = os.environ.get("LLM_PROVIDER", "auto").strip().lower()
+llm_provider = os.environ.get("LLM_PROVIDER", "gemini").strip().lower()
 if llm_provider == "groq":
     _llm = groq_llm
 elif llm_provider == "gemini":
@@ -507,6 +545,11 @@ AGENT_TOOLS = [
 # P1.1: Pre-auth tool list — only authenticate_member is exposed before the member is verified.
 # This saves ~400-600 input tokens per auth turn.
 PREAUTH_TOOLS = [authenticate_member]
+
+# Authentication is a one-way workflow boundary. Keeping the verifier out of
+# the post-auth graph prevents a model turn from silently restarting identity
+# verification after the application has already authenticated the member.
+POSTAUTH_TOOLS = [tool for tool in AGENT_TOOLS if tool is not authenticate_member]
 
 # Pre-auth system prompt — stripped down to auth gate + emergency rule only.
 # Booking/coverage rules are irrelevant pre-auth and just waste tokens.
@@ -549,9 +592,16 @@ def _pre_model_hook(state: dict, config: RunnableConfig) -> dict:
 
     context_parts = []
     if session_id:
-        context_parts.append(f"Current session_id is '{session_id}'. Use this session_id when calling authenticate_member.")
+        if member_id:
+            context_parts.append(f"Current conversation session is '{session_id}'.")
+        else:
+            context_parts.append(
+                f"Current session_id is '{session_id}'. Use this session_id when calling authenticate_member."
+            )
     if member_id:
-        context_parts.append(f"Authenticated member_id is {member_id}.")
+        context_parts.append(
+            f"Authenticated member_id is {member_id}. The member is already verified; do not request verification again."
+        )
     if procedure_code:
         context_parts.append(
             f"Deterministically resolved procedure_code is {procedure_code}. "
@@ -585,7 +635,7 @@ graph_preauth = create_react_agent(
 
 graph_postauth = create_react_agent(
     model=_llm,
-    tools=AGENT_TOOLS,
+    tools=POSTAUTH_TOOLS,
     checkpointer=_memory,
     prompt=SystemMessage(content=SYSTEM_PROMPT),
     pre_model_hook=_pre_model_hook,
@@ -657,8 +707,14 @@ def _clean_spoken_text(text: str) -> str:
 def generate_evidence_response(
     question: str,
     evidence_prompt: str,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[str, dict[str, float]]:
-    """Make the one final model call for a direct RAG or mixed turn."""
+    """Make the one final model call for a direct RAG or mixed turn.
+
+    ``on_event`` is optional so the existing request/response path keeps its
+    tuple return contract.  The streaming endpoint supplies it to receive
+    each text chunk as soon as the provider yields it.
+    """
     messages = [
         SystemMessage(content=EVIDENCE_RESPONSE_SYSTEM_PROMPT),
         HumanMessage(content=evidence_prompt),
@@ -672,8 +728,32 @@ def generate_evidence_response(
     )
 
     first_model_token_at: float | None = None
+    first_model_text_delta_at: float | None = None
     streamed = False
     text_parts: list[str] = []
+
+    def emit_text_delta(chunk_text: str) -> None:
+        nonlocal first_model_text_delta_at
+        if on_event is None:
+            return
+        if first_model_text_delta_at is None:
+            first_model_text_delta_at = time.perf_counter()
+            log_latency_event(
+                "first_model_text_delta",
+                session_id=session_id,
+                first_model_text_delta_ms=(
+                    first_model_text_delta_at - started
+                ) * 1000.0,
+                path="direct_evidence",
+            )
+        on_event(
+            {
+                "type": "model_text_delta",
+                "text": chunk_text,
+                "model_elapsed_ms": (time.perf_counter() - started) * 1000.0,
+            }
+        )
+
     try:
         stream_method = getattr(_llm, "stream", None)
         if callable(stream_method):
@@ -688,9 +768,11 @@ def generate_evidence_response(
                         "first_model_token",
                         session_id=session_id,
                         ttft_ms=(first_model_token_at - started) * 1000.0,
+                        first_model_token_ms=(first_model_token_at - started) * 1000.0,
                         path="direct_evidence",
                     )
                 text_parts.append(chunk_text)
+                emit_text_delta(chunk_text)
 
         if text_parts:
             reply = "".join(text_parts)
@@ -705,9 +787,11 @@ def generate_evidence_response(
                 "first_model_token",
                 session_id=session_id,
                 ttft_ms=(first_model_token_at - started) * 1000.0,
+                first_model_token_ms=(first_model_token_at - started) * 1000.0,
                 path="direct_evidence",
                 streamed=False,
             )
+            emit_text_delta(reply)
     except Exception:
         log_latency_event(
             "model_complete",
@@ -727,6 +811,7 @@ def generate_evidence_response(
         status="success",
         path="direct_evidence",
         streamed=streamed,
+        model_complete_ms=elapsed_ms,
     )
     return _clean_spoken_text(reply), {
         "llm_ms": elapsed_ms,
@@ -737,4 +822,17 @@ def generate_evidence_response(
             2,
         ),
         "tool_ms": 0.0,
+        "first_model_token_ms": round(
+            (first_model_token_at - started) * 1000.0
+            if first_model_token_at is not None
+            else elapsed_ms,
+            2,
+        ),
+        "first_model_text_delta_ms": round(
+            (first_model_text_delta_at - started) * 1000.0
+            if first_model_text_delta_at is not None
+            else 0.0,
+            2,
+        ),
+        "model_complete_ms": elapsed_ms,
     }

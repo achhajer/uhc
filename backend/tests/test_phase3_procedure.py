@@ -76,7 +76,7 @@ def test_message_clarifies_ambiguous_procedure_without_running_agent():
     assert "which part of the body" in response.reply_text.lower()
 
 
-def test_matched_procedure_is_passed_to_agent_context():
+def test_matched_procedure_uses_structured_coverage_without_agent():
     session_id = "phase3-matched"
     save_session_state(AgentSessionState(
         session_id=session_id,
@@ -110,6 +110,16 @@ def test_matched_procedure_is_passed_to_agent_context():
         patched(main, "_get_or_create_db_session", lambda _sid: 1),
         patched(main, "_resolve_procedure_alias", lambda _text: resolve_procedure_alias("knee MRI")),
         patched(main, "_run_agent_turn", fake_agent),
+        patched(main, "_get_member_profile", lambda _member_id: {"plan_id": 1}),
+        patched(main, "_check_coverage", lambda _plan_id, _procedure_code: {
+            "procedure_code": "CPT-73721",
+            "description": "MRI knee without contrast",
+            "is_covered": True,
+            "requires_preauth": True,
+            "cost_sharing_type": "coinsurance",
+            "coinsurance_pct": 10.0,
+            "copay_amount": None,
+        }),
         patched(main, "_persist_session_state", lambda *_args: None),
         patched(main, "synthesize_speech", lambda _text: None),
     ):
@@ -118,7 +128,8 @@ def test_matched_procedure_is_passed_to_agent_context():
             BackgroundTasks(),
         )
 
-    assert captured[0][1]["procedure_code"] == "CPT-73721"
+    assert captured == []
+    assert "covered" in response.reply_text.lower()
     assert response.structured_data["type"] == "check_coverage"
 
 
@@ -154,6 +165,16 @@ def test_mri_body_part_clarification_stays_on_coverage_workflow():
         patched(main, "_get_or_create_db_session", lambda _sid: 1),
         patched(main, "_resolve_procedure_alias", resolve_procedure_alias),
         patched(main, "_run_agent_turn", fake_agent),
+        patched(main, "_get_member_profile", lambda _member_id: {"plan_id": 1}),
+        patched(main, "_check_coverage", lambda _plan_id, _procedure_code: {
+            "procedure_code": "CPT-72148",
+            "description": "MRI lumbar spine without contrast",
+            "is_covered": True,
+            "requires_preauth": True,
+            "cost_sharing_type": "coinsurance",
+            "coinsurance_pct": 10.0,
+            "copay_amount": None,
+        }),
         patched(main, "_persist_session_state", lambda *_args: None),
         patched(main, "synthesize_speech", lambda _text: None),
     ):
@@ -168,7 +189,7 @@ def test_mri_body_part_clarification_stays_on_coverage_workflow():
 
     assert clarification.session_state["pending_procedure_clarification"] is True
     assert clarification.ui_actions == []
-    assert captured_procedure_codes == ["CPT-72148"]
+    assert captured_procedure_codes == []
     assert response.intent == "coverage_check"
     assert response.structured_data["type"] == "check_coverage"
     assert response.session_state["pending_procedure_clarification"] is False
@@ -203,6 +224,16 @@ def test_stream_mri_body_part_clarification_stays_on_coverage_workflow():
         patched(main, "_get_or_create_db_session", lambda _sid: 1),
         patched(main, "_resolve_procedure_alias", resolve_procedure_alias),
         patched(main, "_run_agent_turn", fake_agent),
+        patched(main, "_get_member_profile", lambda _member_id: {"plan_id": 1}),
+        patched(main, "_check_coverage", lambda _plan_id, _procedure_code: {
+            "procedure_code": "CPT-72148",
+            "description": "MRI lumbar spine without contrast",
+            "is_covered": True,
+            "requires_preauth": True,
+            "cost_sharing_type": "coinsurance",
+            "coinsurance_pct": 10.0,
+            "copay_amount": None,
+        }),
         patched(main, "_persist_session_state", lambda *_args: None),
     ):
         clarification = TestClient(main.app).post(
@@ -219,7 +250,7 @@ def test_stream_mri_body_part_clarification_stays_on_coverage_workflow():
     assert response.status_code == 200
     assert '"intent": "coverage_check"' in response.text
     assert '"type": "check_coverage"' in response.text
-    assert captured_procedure_codes == ["CPT-72148"]
+    assert captured_procedure_codes == []
 
 
 def run_all() -> int:
@@ -227,7 +258,7 @@ def run_all() -> int:
         test_representative_aliases_resolve_without_a_model,
         test_generic_mri_requires_body_part_clarification,
         test_message_clarifies_ambiguous_procedure_without_running_agent,
-        test_matched_procedure_is_passed_to_agent_context,
+        test_matched_procedure_uses_structured_coverage_without_agent,
         test_mri_body_part_clarification_stays_on_coverage_workflow,
         test_stream_mri_body_part_clarification_stays_on_coverage_workflow,
     ]

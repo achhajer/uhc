@@ -33,11 +33,16 @@ from __future__ import annotations
 
 import os
 import json
+import base64
+import re
 import time
 import logging
+import inspect
+from queue import Queue
+from threading import Thread
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable
 
 try:
     from dotenv import load_dotenv
@@ -59,9 +64,19 @@ from agent import (
     get_graph,
     get_config,
     _remember_provider_options,
+    active_member_id,
     generate_evidence_response,
 )
-from tts import synthesize_speech
+from tts import (
+    CACHEABLE_TTS_PHRASES,
+    get_last_tts_metrics,
+    reset_last_tts_metrics,
+    synthesize_speech,
+)
+
+# Keep the unauthenticated opening response in one exact static template so
+# it is both deterministic and eligible for the Google-TTS allow-list cache.
+INITIAL_GREETING_AUTH_PROMPT = CACHEABLE_TTS_PHRASES[0]
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -77,6 +92,8 @@ from logger import (
     log_latency_event,
     write_session_turn_log,
 )
+
+
 from booking_guard import (
     BookingConfirmationRequired,
     BookingStateError,
@@ -88,7 +105,12 @@ from booking_guard import (
     is_explicit_booking_confirmation,
     register_pending_booking,
 )
-from datetime_format import format_datetime_for_user, normalize_datetime_text
+from datetime_format import (
+    format_datetime_for_user,
+    normalize_datetime_text,
+    reset_display_timezone,
+    set_display_timezone,
+)
 from privacy import (
     REDACTED_VERIFICATION_INPUT,
     is_sensitive_auth_turn,
@@ -97,14 +119,18 @@ from privacy import (
 )
 from safety import EMERGENCY_REPLY, detect_emergency
 from tools import (
+    authenticate_member as _authenticate_member,
     book_appointment as _book_appointment,
     check_coverage as _check_coverage,
     estimate_cost as _estimate_cost,
+    find_innetwork_providers as _find_innetwork_providers,
     get_member_profile as _get_member_profile,
     get_available_slot as _get_available_slot,
     get_available_slots as _get_available_slots,
     get_provider as _get_provider,
+    match_specialist as _match_specialist,
     resolve_procedure_alias as _resolve_procedure_alias,
+    _normalize_digits,
     _session_pk_map as _tools_session_pk_map,
 )
 from procedure_resolver import (
@@ -112,7 +138,12 @@ from procedure_resolver import (
     describe_procedure_code,
 )
 from errors import error_from_http_detail, error_payload
-from intent_router import IntentDecision, current_step_for_intent, route_intent
+from intent_router import (
+    IntentDecision,
+    current_step_for_intent,
+    is_simple_greeting,
+    route_intent,
+)
 from provider_selection import mentions_provider_choice, resolve_provider_choice
 from session_state import (
     AgentSessionState,
@@ -149,6 +180,9 @@ _supabase: Client = create_client(
 _db_session_pk: dict[str, int] = {}
 _session_member_id: dict[str, int] = {}
 _auth_stage: dict[str, str] = {}
+# Last-four verification input is kept only in process memory until the birth
+# year arrives. It is never persisted or included in response metadata/logs.
+_pending_auth_ssn: dict[str, str] = {}
 
 # ---------------------------------------------------------------------------
 # Structured-data priority for frontend card rendering.
@@ -256,20 +290,24 @@ class MessageRequest(BaseModel):
     client_started_at_ms: int | None = None
     client_eos_at_ms: int | None = None
     client_input_mode: str = "typed"
+    client_timezone: str | None = None
 
 
 class ProviderActionRequest(BaseModel):
     session_id: str
     provider_id: int
+    client_timezone: str | None = None
 
 
 class SlotActionRequest(BaseModel):
     session_id: str
     slot_id: int
+    client_timezone: str | None = None
 
 
 class BookingActionRequest(BaseModel):
     session_id: str
+    client_timezone: str | None = None
 
 
 class RagDebugRequest(BaseModel):
@@ -289,7 +327,7 @@ class MessageResponse(BaseModel):
     reply_text: str
     structured_data: dict | None = None   # member_card or tool result + type tag
     turn_id: str | None = None            # for frontend latency correlation
-    audio_content: str | None = None      # base64-encoded MP3 from Google Cloud TTS; omitted if TTS failed
+    audio_content: str | None = None      # base64-encoded MP3 from Google Cloud TTS; omitted when deferred
     intent: str | None = None
     session_state: dict[str, Any] | None = None
     ui_actions: list[dict[str, str]] = Field(default_factory=list)
@@ -297,6 +335,21 @@ class MessageResponse(BaseModel):
     rag_used: bool = False
     sources: list[dict[str, Any]] = Field(default_factory=list)
     timing: dict[str, float] | None = None
+
+
+class TtsRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=4000)
+    session_id: str | None = None
+    turn_id: str | None = None
+
+
+class TtsResponse(BaseModel):
+    audio_content: str
+    provider: str = "google_cloud_tts"
+    timing: dict[str, float] = Field(default_factory=dict)
+    cache_hit: bool = False
+    cacheable: bool = False
+    external_api_calls: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -389,6 +442,28 @@ def _ensure_session_state(session_id: str, db_pk: int) -> AgentSessionState:
         )
         _persist_session_state(db_pk, state)
 
+    legacy_member_id = _session_member_id.get(session_id)
+    if legacy_member_id is not None and (
+        not state.authenticated or state.member_id != legacy_member_id
+    ):
+        # The process-local member cache is authoritative once authentication
+        # has succeeded. Promote it back into structured state before routing
+        # so a later turn cannot fall into the pre-auth graph.
+        state = save_session_state(
+            state.model_copy(
+                update={
+                    "authenticated": True,
+                    "member_id": legacy_member_id,
+                    "auth_stage": "complete",
+                    "current_step": (
+                        "understand_need"
+                        if state.current_step == "verify"
+                        else state.current_step
+                    ),
+                }
+            )
+        )
+        _persist_session_state(db_pk, state)
     if state.authenticated and state.member_id is not None:
         _session_member_id[session_id] = state.member_id
     if state.auth_stage:
@@ -416,6 +491,837 @@ def _public_session_state(state: AgentSessionState) -> dict[str, Any]:
         "selected_slot_datetime": state.selected_slot_datetime,
         "coverage_checked": state.coverage_checked,
     }
+
+
+def _fast_greeting_response(
+    body: MessageRequest,
+    turn_id: str,
+    request_started: float,
+    path: str = "message",
+) -> MessageResponse:
+    """Answer a pure greeting without DB, LLM, or cloud-TTS latency.
+
+    Google Cloud TTS is requested by the frontend through ``/agent/tts``
+    after this immediate text response. This keeps the greeting fast without
+    silently making browser speech the normal voice.
+    """
+    state = get_session_state(body.session_id)
+    member_id = _session_member_id.get(body.session_id)
+    if member_id is not None and not state.authenticated:
+        state = save_session_state(
+            state.model_copy(
+                update={
+                    "authenticated": True,
+                    "member_id": member_id,
+                    "auth_stage": "complete",
+                }
+            )
+        )
+
+    authenticated = bool(state.authenticated)
+    if not authenticated:
+        # A greeting starts the unauthenticated workflow at the verification
+        # gate.  This is memory-only state and does not create a DB session.
+        state = save_session_state(
+            state.model_copy(
+                update={
+                    "authenticated": False,
+                    "current_intent": "auth",
+                    "current_step": "verify",
+                }
+            )
+        )
+    intent = "general_help" if authenticated else "auth"
+    reply_text = (
+        "Hi. How can I help with your benefits today?"
+        if authenticated
+        else INITIAL_GREETING_AUTH_PROMPT
+    )
+    elapsed_ms = round((time.perf_counter() - request_started) * 1000.0, 2)
+    log_latency_event(
+        "routing_end",
+        session_id=body.session_id,
+        duration_ms=elapsed_ms,
+        status="success",
+        path=path,
+        intent=intent,
+        rag_mode="structured_only",
+        fast_path="simple_greeting",
+    )
+    log_analytics_event(
+        event_type="intent_classified",
+        data={"session_id": body.session_id, "intent": intent},
+    )
+    log_analytics_event(
+        event_type="rag_route",
+        data={
+            "session_id": body.session_id,
+            "use_rag": False,
+            "mode": "structured_only",
+            "reason": "simple_greeting_fast_path",
+        },
+    )
+    log_latency_event(
+        "first_text",
+        session_id=body.session_id,
+        duration_ms=elapsed_ms,
+        status="success",
+        path=path,
+        fast_path="simple_greeting",
+    )
+    log_analytics_event(
+        event_type="agent_turn",
+        data={
+            "session_id": body.session_id,
+            "intent": intent,
+            "user_text_len": len(body.text),
+            "reply_text_len": len(reply_text),
+            "tools_called": [],
+            "tool_count": 0,
+            "db_session_ms": 0.0,
+            "db_ms": 0.0,
+            "agent_turn_ms": 0.0,
+            "routing_ms": elapsed_ms,
+            "llm_ms": 0.0,
+            "ttft_ms": 0.0,
+            "tool_ms": 0.0,
+            "first_text_ms": elapsed_ms,
+            "tts_ms": 0.0,
+            "tts_lookup_ms": 0.0,
+            "tts_api_ms": 0.0,
+            "total_duration_ms": elapsed_ms,
+            "total_backend_ms": elapsed_ms,
+            "rag_used": False,
+            "input_mode": body.client_input_mode,
+            "frontend_fetch_latency_ms": (
+                round(time.time() * 1000 - body.client_started_at_ms, 2)
+                if body.client_started_at_ms
+                else None
+            ),
+            "fast_path": "simple_greeting",
+        },
+    )
+    log_latency_event(
+        "response_complete",
+        session_id=body.session_id,
+        duration_ms=elapsed_ms,
+        status="success",
+        path=path,
+        response_kind="message",
+        rag_used=False,
+        first_text_ms=elapsed_ms,
+        tts_ms=0.0,
+        tts_lookup_ms=0.0,
+        tts_api_ms=0.0,
+        total_backend_ms=elapsed_ms,
+        fast_path="simple_greeting",
+    )
+    return MessageResponse(
+        reply_text=reply_text,
+        turn_id=turn_id,
+        intent=intent,
+        session_state=_public_session_state(state),
+        ui_actions=_ui_actions_for(state),
+        rag_used=False,
+        sources=[],
+        timing={
+            "db_session_ms": 0.0,
+            "db_ms": 0.0,
+            "routing_ms": elapsed_ms,
+            "agent_turn_ms": 0.0,
+            "llm_ms": 0.0,
+            "ttft_ms": 0.0,
+            "tool_ms": 0.0,
+            "first_text_ms": elapsed_ms,
+            "tts_ms": 0.0,
+            "tts_lookup_ms": 0.0,
+            "tts_api_ms": 0.0,
+            "total_duration_ms": elapsed_ms,
+            "total_backend_ms": elapsed_ms,
+        },
+    )
+
+
+def _deterministic_auth_turn(
+    session_id: str,
+    text: str,
+    state: AgentSessionState,
+) -> tuple[str, list[dict[str, Any]], AgentSessionState, float]:
+    """Handle common two-step verification inputs without an LLM call."""
+    stage = _auth_stage.get(session_id) or state.auth_stage or "awaiting_ssn"
+    digits = _normalize_digits(text)
+
+    if stage != "awaiting_birth_year":
+        if len(digits) < 4:
+            _auth_stage[session_id] = "awaiting_ssn"
+            return (
+                "Before I can discuss benefits, please tell me the last 4 digits of your SSN.",
+                [],
+                state.model_copy(update={"auth_stage": "awaiting_ssn"}),
+                0.0,
+            )
+        last4 = digits[-4:]
+        _pending_auth_ssn[session_id] = last4
+        _auth_stage[session_id] = "awaiting_birth_year"
+        return (
+            "Thank you. What year were you born?",
+            [],
+            state.model_copy(update={"auth_stage": "awaiting_birth_year"}),
+            0.0,
+        )
+
+    last4 = _pending_auth_ssn.get(session_id)
+    if not last4:
+        _auth_stage[session_id] = "awaiting_ssn"
+        return (
+            "Please tell me the last 4 digits of your SSN first.",
+            [],
+            state.model_copy(update={"auth_stage": "awaiting_ssn"}),
+            0.0,
+        )
+
+    year_digits = digits[-4:] if len(digits) >= 4 else ""
+    try:
+        year = int(year_digits)
+    except ValueError:
+        year = 0
+    if not 1900 <= year <= datetime.now(timezone.utc).year:
+        return (
+            "Please tell me your four-digit birth year.",
+            [],
+            state.model_copy(update={"auth_stage": "awaiting_birth_year"}),
+            0.0,
+        )
+
+    tool_started = time.perf_counter()
+    result = _authenticate_member(session_id, last4, year)
+    tool_ms = (time.perf_counter() - tool_started) * 1000.0
+    tool_results = [
+        {
+            "tool": "authenticate_member",
+            "args": {
+                "session_id": session_id,
+                "last4_ssn_spoken": last4,
+                "birth_year_spoken": year,
+            },
+            "result": result,
+        }
+    ]
+    _pending_auth_ssn.pop(session_id, None)
+    if result.get("authenticated"):
+        try:
+            _session_member_id[session_id] = int(result["member_id"])
+        except (KeyError, TypeError, ValueError):
+            pass
+        _auth_stage[session_id] = "complete"
+        name = result.get("name") or "there"
+        plan_name = result.get("plan_name") or "your plan"
+        reply = f"Hi {name}, how can I help with your {plan_name} benefits today?"
+        next_state = state.model_copy(update={"auth_stage": "complete"})
+    elif result.get("locked"):
+        _auth_stage[session_id] = "awaiting_ssn"
+        reply = (
+            "I couldn't verify your account after several attempts. "
+            "Please contact a representative for help."
+        )
+        next_state = state.model_copy(update={"auth_stage": "awaiting_ssn"})
+    else:
+        _auth_stage[session_id] = "awaiting_ssn"
+        reply = (
+            "I'm sorry, those details did not match your account. "
+            "Please try again with your last 4 SSN digits."
+        )
+        next_state = state.model_copy(update={"auth_stage": "awaiting_ssn"})
+    return reply, tool_results, next_state, tool_ms
+
+
+def _format_currency(value: Any) -> str:
+    """Format a numeric benefit amount for concise spoken output."""
+    try:
+        amount = float(value)
+    except (TypeError, ValueError):
+        return "$0"
+    if amount.is_integer():
+        return f"${amount:,.0f}"
+    return f"${amount:,.2f}"
+
+
+def _run_structured_benefit_turn(
+    session_id: str,
+    intent: str,
+    procedure_code: str,
+) -> tuple[str, list[dict[str, Any]], dict[str, float]]:
+    """Answer exact coverage/cost questions with structured tools only.
+
+    These values are authoritative database operations. Sending them through
+    the conversational model adds latency and creates an unnecessary failure
+    mode for questions that do not need natural-language reasoning.
+    """
+    started = time.perf_counter()
+    member_id = _session_member_id.get(session_id)
+    if member_id is None:
+        return (
+            "I could not verify your member details, so I do not want to guess. Please try again.",
+            [],
+            {"llm_ms": 0.0, "ttft_ms": 0.0, "tool_ms": 0.0},
+        )
+
+    tool_results: list[dict[str, Any]] = []
+    try:
+        profile = _get_member_profile(int(member_id))
+        tool_results.append(
+            {
+                "tool": "get_member_profile",
+                "args": {"member_id": int(member_id)},
+                "result": profile,
+            }
+        )
+        coverage = _check_coverage(int(profile["plan_id"]), procedure_code)
+        tool_results.append(
+            {
+                "tool": "check_coverage",
+                "args": {
+                    "plan_id": int(profile["plan_id"]),
+                    "procedure_code": procedure_code,
+                },
+                "result": coverage,
+            }
+        )
+
+        description = str(coverage.get("description") or procedure_code)
+        if not coverage.get("is_covered"):
+            reply = f"No, {description} is not covered under your plan."
+        elif intent == "cost_estimate":
+            procedure = describe_procedure_code(procedure_code) or {}
+            typical_cost = procedure.get("typical_cost")
+            if typical_cost is None:
+                reply = (
+                    f"{description} is covered. To estimate your responsibility, "
+                    "please tell me the expected billed amount."
+                )
+            else:
+                cost = _estimate_cost(
+                    int(member_id), procedure_code, float(typical_cost)
+                )
+                tool_results.append(
+                    {
+                        "tool": "estimate_cost",
+                        "args": {
+                            "member_id": int(member_id),
+                            "procedure_code": procedure_code,
+                            "estimated_total_cost": float(typical_cost),
+                        },
+                        "result": cost,
+                    }
+                )
+                member_pays = cost.get(
+                    "estimated_member_responsibility", cost.get("member_pays")
+                )
+                reply = (
+                    f"For an estimated billed amount of {_format_currency(typical_cost)}, "
+                    f"your estimated responsibility is {_format_currency(member_pays)}. "
+                    "This is an estimate based on your deductible and plan cost sharing."
+                )
+        elif coverage.get("cost_sharing_type") == "copay":
+            reply = (
+                f"Yes, {description} is covered. Your cost share is "
+                f"a {_format_currency(coverage.get('copay_amount'))} copay."
+            )
+        else:
+            percentage = coverage.get("coinsurance_pct")
+            reply = (
+                f"Yes, {description} is covered. Your cost share is "
+                f"{float(percentage or 0):g}% coinsurance."
+            )
+
+        if coverage.get("requires_preauth"):
+            reply += " Prior authorization is required."
+    except Exception:
+        log.exception("Structured benefit lookup failed")
+        return (
+            "I could not retrieve the exact plan result right now, so I do not want to guess. Please try again.",
+            tool_results,
+            {
+                "llm_ms": 0.0,
+                "ttft_ms": 0.0,
+                "tool_ms": (time.perf_counter() - started) * 1000.0,
+            },
+        )
+
+    return (
+        reply,
+        tool_results,
+        {
+            "llm_ms": 0.0,
+            "ttft_ms": 0.0,
+            "tool_ms": (time.perf_counter() - started) * 1000.0,
+        },
+    )
+
+
+_PROVIDER_SPECIALTY_ALIASES: tuple[tuple[str, str], ...] = (
+    ("orthopaedic", "Orthopedics"),
+    ("orthopedic", "Orthopedics"),
+    ("bone doctor", "Orthopedics"),
+    ("cardiologist", "Cardiology"),
+    ("heart doctor", "Cardiology"),
+    ("dermatologist", "Dermatology"),
+    ("skin doctor", "Dermatology"),
+    ("neurologist", "Neurology"),
+    ("nerve doctor", "Neurology"),
+    ("primary care", "General Practice"),
+    ("family doctor", "General Practice"),
+    ("family medicine", "General Practice"),
+    ("general practitioner", "General Practice"),
+    ("general practice", "General Practice"),
+)
+_PROVIDER_CITY_ALIASES: tuple[tuple[str, str], ...] = (
+    ("scottsdale", "Scottsdale"),
+    ("phoenix", "Phoenix"),
+    ("tempe", "Tempe"),
+)
+
+
+def _resolve_provider_search_request(
+    text: str,
+    state: AgentSessionState,
+) -> dict[str, str] | None:
+    """Resolve only explicit specialty-and-city searches without an LLM.
+
+    A generic "find a doctor" request remains on the conversational path so
+    the assistant can ask the member what kind of care they need.  This fast
+    path is deliberately conservative and never invents a specialty or city.
+    """
+    normalized = re.sub(r"[^a-z0-9 ]", " ", (text or "").lower())
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    specialty = state.specialty
+    for alias, canonical in _PROVIDER_SPECIALTY_ALIASES:
+        if re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", normalized):
+            specialty = canonical
+            break
+    city = state.city
+    for alias, canonical in _PROVIDER_CITY_ALIASES:
+        if re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", normalized):
+            city = canonical
+            break
+    if not specialty or not city:
+        return None
+    if not any(
+        phrase in normalized
+        for phrase in ("find", "search", "show", "near", "in network", "in-network")
+    ):
+        return None
+    if not any(
+        phrase in normalized
+        for phrase in ("provider", "providers", "doctor", "doctors")
+    ):
+        return None
+    return {"specialty": specialty, "city": city}
+
+
+def _is_verification_status_question(text: str) -> bool:
+    """Recognize a narrow post-auth question that needs no model reasoning."""
+    normalized = re.sub(r"[^a-z0-9 ]", " ", (text or "").lower())
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    return any(
+        phrase in normalized
+        for phrase in (
+            "am i verified",
+            "is my account verified",
+            "has my account been verified",
+            "did you verify me",
+            "have you verified me",
+        )
+    )
+
+
+def _is_reverification_request(text: str) -> bool:
+    """Detect a model reply that incorrectly asks an authenticated member to verify again."""
+    normalized = re.sub(r"[^a-z0-9 ]", " ", (text or "").lower())
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    if "already verified" in normalized:
+        return False
+    return any(
+        phrase in normalized
+        for phrase in (
+            "last 4",
+            "last four",
+            "social security",
+            "ssn",
+            "birth year",
+            "date of birth",
+            "what year were you born",
+            "verify your identity",
+            "verify your account",
+            "verification details",
+            "authenticate your",
+        )
+    )
+
+
+def _guard_post_auth_reply(reply_text: str, user_text: str, session_id: str) -> str:
+    """Replace an unsafe re-verification request with a short safe correction."""
+    if not _is_reverification_request(reply_text):
+        return reply_text
+    log.warning(
+        "Blocked a post-auth re-verification reply for session=%s",
+        session_id,
+    )
+    normalized_user_text = re.sub(r"[^a-z0-9 ]", " ", (user_text or "").lower())
+    normalized_user_text = re.sub(r"\s+", " ", normalized_user_text).strip()
+    if "mri" in normalized_user_text or "scan" in normalized_user_text:
+        return (
+            "Your membership is already verified. I can continue with your MRI request "
+            "without asking for those details."
+        )
+    return (
+        "Your membership is already verified. I can continue with your request "
+        "without asking for those details."
+    )
+
+
+def _run_deterministic_symptom_turn(
+    session_id: str,
+    text: str,
+) -> tuple[str, list[dict[str, Any]], dict[str, float]]:
+    """Map an obvious symptom to a specialty without a conversational LLM call."""
+    started = time.perf_counter()
+    result = _match_specialist(text)
+    specialty = result.get("specialty") or "General Practice"
+    if result.get("is_emergency_flag"):
+        reply = EMERGENCY_REPLY
+    else:
+        spoken_specialty = {
+            "Orthopedics": "an orthopedic",
+            "Cardiology": "a cardiology",
+            "Dermatology": "a dermatology",
+            "Neurology": "a neurology",
+            "Ophthalmology": "an ophthalmology",
+            "General Practice": "a primary-care",
+        }.get(specialty, f"a {str(specialty).lower()}")
+        reply = f"That sounds like something {spoken_specialty} specialist would look at."
+    return (
+        reply,
+        [{
+            "tool": "match_specialist",
+            "args": {"symptom_description": text},
+            "result": result,
+        }],
+        {
+            "llm_ms": 0.0,
+            "ttft_ms": 0.0,
+            "tool_ms": (time.perf_counter() - started) * 1000.0,
+        },
+    )
+
+
+def _run_first_slot_selection_turn(
+    session_id: str,
+    state: AgentSessionState,
+) -> tuple[str, list[dict[str, Any]], dict[str, float]]:
+    """Select the earliest current slot and stage it for explicit confirmation."""
+    started = time.perf_counter()
+    provider_id = state.selected_provider_id
+    member_id = state.member_id or _session_member_id.get(session_id)
+    if provider_id is None or member_id is None:
+        return (
+            "Please choose an in-network provider before selecting an appointment time.",
+            [],
+            {"llm_ms": 0.0, "ttft_ms": 0.0, "tool_ms": 0.0},
+        )
+    slots = _get_available_slots(int(provider_id))
+    if not slots:
+        return (
+            "I could not find an available appointment time for that provider. Please choose another provider or ask for a representative.",
+            [{
+                "tool": "get_available_slots",
+                "args": {"provider_id": int(provider_id)},
+                "result": [],
+            }],
+            {
+                "llm_ms": 0.0,
+                "ttft_ms": 0.0,
+                "tool_ms": (time.perf_counter() - started) * 1000.0,
+            },
+        )
+
+    first_slot = slots[0]
+    procedure_code = state.procedure_code or "CPT-99213"
+    pending = register_pending_booking(
+        session_id=session_id,
+        member_id=int(member_id),
+        provider_id=int(provider_id),
+        slot_id=int(first_slot["slot_id"]),
+        procedure_code=procedure_code,
+        provider_name=state.selected_provider_name,
+        slot_datetime=first_slot.get("datetime"),
+    )
+    pending_data = pending.as_dict() if pending else {}
+    results = [{
+        "tool": "get_available_slots",
+        "args": {
+            "provider_id": int(provider_id),
+            "provider_name": state.selected_provider_name,
+        },
+        "result": slots,
+    }]
+    display_time = format_datetime_for_user(first_slot.get("datetime")) or first_slot.get("datetime_display") or "the first available time"
+    reply = (
+        f"The first available appointment with {state.selected_provider_name or 'the selected provider'} "
+        f"is {display_time}. Nothing has been booked yet. Say yes to confirm."
+    )
+    return (
+        reply,
+        results,
+        {
+            "llm_ms": 0.0,
+            "ttft_ms": 0.0,
+            "tool_ms": (time.perf_counter() - started) * 1000.0,
+        },
+    )
+
+
+_SLOT_MONTHS = {
+    "jan": 1,
+    "january": 1,
+    "feb": 2,
+    "february": 2,
+    "mar": 3,
+    "march": 3,
+    "apr": 4,
+    "april": 4,
+    "may": 5,
+    "jun": 6,
+    "june": 6,
+    "jul": 7,
+    "july": 7,
+    "aug": 8,
+    "august": 8,
+    "sep": 9,
+    "sept": 9,
+    "september": 9,
+    "oct": 10,
+    "october": 10,
+    "nov": 11,
+    "november": 11,
+    "dec": 12,
+    "december": 12,
+}
+_SLOT_MONTH_PATTERN = "|".join(
+    sorted(_SLOT_MONTHS, key=len, reverse=True)
+)
+_SLOT_TIME_PATTERN = re.compile(
+    r"\b(1[0-2]|0?[1-9])\s*(?::|\.)?\s*([0-5]\d)?\s*"
+    r"(a\.?\s*m\.?|p\.?\s*m\.?)\b",
+    re.IGNORECASE,
+)
+
+
+def _clock_parts(hour: int, minute: int, meridiem: str) -> tuple[int, int]:
+    normalized_meridiem = re.sub(r"[^a-z]", "", meridiem.lower())
+    if normalized_meridiem == "am":
+        return hour % 12, minute
+    return hour % 12 + 12, minute
+
+
+def _requested_slot_parts(text: str) -> dict[str, int | None] | None:
+    """Extract a conservative local date/time from a spoken slot choice."""
+    normalized = (text or "").lower().replace("\u2019", "'")
+    normalized = re.sub(r"[,.]", " ", normalized)
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+
+    time_match = _SLOT_TIME_PATTERN.search(normalized)
+    if not time_match:
+        return None
+    hour, minute = _clock_parts(
+        int(time_match.group(1)),
+        int(time_match.group(2) or 0),
+        time_match.group(3),
+    )
+
+    month: int | None = None
+    day: int | None = None
+    month_first = re.search(
+        rf"\b({_SLOT_MONTH_PATTERN})\s+(\d{{1,2}})(?:st|nd|rd|th)?\b",
+        normalized,
+    )
+    day_first = re.search(
+        rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+({_SLOT_MONTH_PATTERN})\b",
+        normalized,
+    )
+    if month_first:
+        month = _SLOT_MONTHS[month_first.group(1)]
+        day = int(month_first.group(2))
+    elif day_first:
+        day = int(day_first.group(1))
+        month = _SLOT_MONTHS[day_first.group(2)]
+    else:
+        # Support phrases such as "the 13th at 7:30 PM" when the offered
+        # dates make the day unambiguous.
+        day_only = re.search(
+            r"\b(?:choose|select|on|for|the)\s+(\d{1,2})(?:st|nd|rd|th)?\b",
+            normalized,
+        )
+        if day_only:
+            day = int(day_only.group(1))
+
+    if day is not None and not 1 <= day <= 31:
+        return None
+    return {"month": month, "day": day, "hour": hour, "minute": minute}
+
+
+def _slot_display_parts(value: Any) -> tuple[int, int, int, int] | None:
+    """Return month/day/hour/minute using the request's display timezone."""
+    display = format_datetime_for_user(value) or ""
+    match = re.search(
+        r"\b[A-Za-z]{3}\s+([A-Za-z]+)\s+(\d{1,2})\s+at\s+"
+        r"(\d{1,2})(?::(\d{2}))?\s+(AM|PM)\b",
+        display,
+        re.IGNORECASE,
+    )
+    if not match:
+        return None
+    month = _SLOT_MONTHS.get(match.group(1).lower())
+    if month is None:
+        return None
+    hour, minute = _clock_parts(
+        int(match.group(3)),
+        int(match.group(4) or 0),
+        match.group(5),
+    )
+    return month, int(match.group(2)), hour, minute
+
+
+def _looks_like_slot_selection(text: str) -> bool:
+    """Recognize a spoken date/time choice while a provider is selected."""
+    if not _SLOT_TIME_PATTERN.search((text or "").lower()):
+        return False
+    normalized = re.sub(r"[^a-z0-9 ]", " ", (text or "").lower())
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    return bool(
+        re.search(
+            rf"\b(?:{_SLOT_MONTH_PATTERN})\b|\b(?:choose|select|book|schedule|slot|appointment|time)\b",
+            normalized,
+        )
+    )
+
+
+def _run_deterministic_slot_selection_turn(
+    session_id: str,
+    text: str,
+    state: AgentSessionState,
+) -> tuple[str, list[dict[str, Any]], dict[str, float]]:
+    """Match an offered local date/time and stage it for confirmation."""
+    started = time.perf_counter()
+    provider_id = state.selected_provider_id
+    member_id = state.member_id or _session_member_id.get(session_id)
+    provider_name = state.selected_provider_name or "the selected provider"
+    if provider_id is None or member_id is None:
+        return (
+            "Please choose an in-network provider before selecting an appointment time.",
+            [],
+            {"llm_ms": 0.0, "ttft_ms": 0.0, "tool_ms": 0.0},
+        )
+
+    slots = _get_available_slots(int(provider_id))
+    requested = _requested_slot_parts(text)
+    matching_slots = []
+    if requested:
+        for slot in slots:
+            parts = _slot_display_parts(slot.get("datetime"))
+            if parts is None:
+                continue
+            month, day, hour, minute = parts
+            if hour != requested["hour"] or minute != requested["minute"]:
+                continue
+            if requested["month"] is not None and month != requested["month"]:
+                continue
+            if requested["day"] is not None and day != requested["day"]:
+                continue
+            matching_slots.append(slot)
+
+    slot_result = {
+        "tool": "get_available_slots",
+        "args": {
+            "provider_id": int(provider_id),
+            "provider_name": state.selected_provider_name,
+        },
+        "result": slots,
+    }
+    if len(matching_slots) != 1:
+        reply = (
+            f"I could not match that appointment time for {provider_name}. "
+            "Please choose one of the available times shown."
+            if slots
+            else f"There are no current appointment times for {provider_name}."
+        )
+        return (
+            reply,
+            [slot_result],
+            {
+                "llm_ms": 0.0,
+                "ttft_ms": 0.0,
+                "tool_ms": (time.perf_counter() - started) * 1000.0,
+            },
+        )
+
+    offered_slot = matching_slots[0]
+    try:
+        selected_slot = _get_available_slot(
+            int(offered_slot["slot_id"]),
+            provider_id=int(provider_id),
+        )
+    except Exception:
+        return (
+            f"That time is no longer available for {provider_name}. Please choose another time shown.",
+            [slot_result],
+            {
+                "llm_ms": 0.0,
+                "ttft_ms": 0.0,
+                "tool_ms": (time.perf_counter() - started) * 1000.0,
+            },
+        )
+
+    procedure_code = state.procedure_code or "CPT-99213"
+    pending = register_pending_booking(
+        session_id=session_id,
+        member_id=int(member_id),
+        provider_id=int(provider_id),
+        slot_id=int(selected_slot["slot_id"]),
+        procedure_code=procedure_code,
+        provider_name=state.selected_provider_name,
+        slot_datetime=selected_slot.get("datetime"),
+    )
+    pending_result = {
+        "booked": False,
+        "status": "confirmation_required",
+        "error_code": "BOOKING_CONFIRMATION_REQUIRED",
+        "message": "The appointment is ready. Ask the member to explicitly confirm before booking.",
+        "pending_booking": pending.as_dict() if pending else None,
+    }
+    reply_time = format_datetime_for_user(selected_slot.get("datetime")) or "the selected time"
+    reply = (
+        f"I have {provider_name} on {reply_time} ready to confirm. "
+        "Please say yes to book it."
+    )
+    return (
+        reply,
+        [slot_result, {
+            "tool": "book_appointment",
+            "args": {
+                "member_id": int(member_id),
+                "provider_id": int(provider_id),
+                "slot_id": int(selected_slot["slot_id"]),
+                "procedure_code": procedure_code,
+            },
+            "result": pending_result,
+        }],
+        {
+            "llm_ms": 0.0,
+            "ttft_ms": 0.0,
+            "tool_ms": (time.perf_counter() - started) * 1000.0,
+        },
+    )
 
 
 def _ui_actions_for(state: AgentSessionState) -> list[dict[str, str]]:
@@ -521,8 +1427,9 @@ def _auth_stage_for(session_id: str) -> str:
 
 
 @contextmanager
-def _action_context(session_id: str):
+def _action_context(session_id: str, client_timezone: str | None = None):
     """Give deterministic UI actions the same safe logging context as messages."""
+    timezone_token = set_display_timezone(client_timezone)
     session_token = active_session_id.set(session_id)
     tools_token = current_turn_tools.set([])
     turn_token = current_turn_id.set(new_turn_id())
@@ -532,6 +1439,7 @@ def _action_context(session_id: str):
         active_session_id.reset(session_token)
         current_turn_tools.reset(tools_token)
         current_turn_id.reset(turn_token)
+        reset_display_timezone(timezone_token)
 
 
 def _update_auth_stage(
@@ -740,8 +1648,14 @@ def _run_direct_rag_turn(
     session_id: str,
     rag_route: Any,
     procedure_code: str | None = None,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[str, list[dict], dict, RagResult | None]:
-    """Retrieve evidence and make one final generation call for RAG routes."""
+    """Retrieve evidence and make one final generation call for RAG routes.
+
+    The optional callback is used only by ``/agent/stream``. Retrieval and
+    structured-tool work still complete before generation, while generation
+    itself forwards each model text chunk immediately.
+    """
     rag_started = time.perf_counter()
     query = rag_route.query_hint or text
     tool_results: list[dict] = []
@@ -935,9 +1849,13 @@ def _run_direct_rag_turn(
         warnings=warnings,
     )
     try:
+        generation_kwargs = (
+            {"on_event": on_event} if on_event is not None else {}
+        )
         reply_text, generation_timing = generate_evidence_response(
             text,
             evidence.prompt_for(text),
+            **generation_kwargs,
         )
     except Exception:
         log.exception("Direct evidence generation failed")
@@ -1005,30 +1923,105 @@ def _run_direct_rag_turn(
     )
 
 
+def _message_text(message: Any, skip_tool_calls: bool = False) -> str:
+    """Extract only spoken text from an AI message or message chunk."""
+    if isinstance(message, ToolMessage):
+        return ""
+    message_type = str(getattr(message, "type", "")).lower()
+    if not isinstance(message, AIMessage) and message_type not in {
+        "ai",
+        "aimessage",
+        "aimessagechunk",
+    }:
+        return ""
+    if skip_tool_calls and (
+        getattr(message, "tool_calls", None)
+        or getattr(message, "tool_call_chunks", None)
+    ):
+        return ""
+    content = getattr(message, "content", "")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, dict):
+        block_type = str(content.get("type", "")).lower()
+        if "tool" in block_type or block_type in {"reasoning", "thinking"}:
+            return ""
+        return str(content.get("text", content.get("content", "")) or "")
+    if isinstance(content, list):
+        text_parts: list[str] = []
+        for block in content:
+            if isinstance(block, str):
+                text_parts.append(block)
+                continue
+            if not isinstance(block, dict):
+                continue
+            block_type = str(block.get("type", "")).lower()
+            if "tool" in block_type or block_type in {"reasoning", "thinking"}:
+                continue
+            if block.get("text") is not None:
+                text_parts.append(str(block.get("text") or ""))
+            elif block.get("content") is not None:
+                text_parts.append(str(block.get("content") or ""))
+        return "".join(text_parts)
+    return str(content or "")
+
+
+def _graph_stream_parts(item: Any):
+    """Normalize LangGraph v1/v2 and legacy update-only stream records."""
+    if isinstance(item, dict) and item.get("type") in {"messages", "updates"}:
+        yield item["type"], item.get("data")
+        return
+    if isinstance(item, tuple) and len(item) == 2 and item[0] in {
+        "messages",
+        "updates",
+    }:
+        yield item[0], item[1]
+        return
+    yield "updates", item
+
+
+def _notify_stream_event(
+    on_event: Callable[[dict[str, Any]], None] | None,
+    event: dict[str, Any],
+) -> None:
+    if on_event is not None:
+        on_event(event)
+
+
 def _run_agent_turn(
     text: str,
     session_id: str,
     procedure_code: str | None = None,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[str, list[dict], dict]:
-    """
-    Stream one turn through the LangGraph agent for the given session_id.
-    Returns (reply_text, tool_results, timing_ms) where timing_ms contains:
-      llm_ms: pure LLM time (first to last AI message)
-      tool_ms: cumulative tool execution time
+    """Run one LangGraph turn, optionally forwarding real model chunks.
+
+    ``stream_mode="messages"`` carries provider-generated AIMessageChunk
+    objects.  ``updates`` is consumed alongside it only for completed node
+    state, especially parsed tool calls and ToolMessages.  The return value
+    still contains the complete response for transcripts, logs, and guards.
     """
     member_id = _session_member_id.get(session_id)
+    if member_id is None:
+        # The structured workflow state is authoritative. Keep the legacy
+        # graph cache synchronized even after a process-local state hydrate.
+        session_state = get_session_state(session_id)
+        if session_state.authenticated and session_state.member_id is not None:
+            member_id = session_state.member_id
+            _session_member_id[session_id] = member_id
     config = get_config(
         session_id,
         member_id=member_id,
         procedure_code=procedure_code,
     )
-    # P1.1: Select graph based on auth state — pre-auth gets 1 tool, post-auth gets the full tool set
+    # P1.1: Select graph based on auth state — pre-auth gets 1 tool, post-auth
+    # gets the full tool set.
     active_graph = get_graph(is_authenticated=member_id is not None)
-    reply_text: str = ""
+    reply_parts: list[str] = []
     tool_results: list[dict] = []
     pending_calls: dict[str, dict] = {}
+    announced_tool_calls: set[str] = set()
 
-    # Latency checkpoints
     model_started = time.perf_counter()
     log_latency_event(
         "model_request_start",
@@ -1036,23 +2029,117 @@ def _run_agent_turn(
         path="langgraph_agent",
     )
     first_model_token_at: float | None = None
+    first_model_text_delta_at: float | None = None
     t_llm_start: float | None = None
-    t_llm_end:   float | None = None
+    t_llm_end: float | None = None
     t_tool_total: float = 0.0
 
+    def note_model_token(output_type: str) -> None:
+        nonlocal first_model_token_at, t_llm_start, t_llm_end
+        now = time.perf_counter()
+        if first_model_token_at is None:
+            first_model_token_at = now
+            elapsed_ms = (now - model_started) * 1000.0
+            log_latency_event(
+                "first_model_token",
+                session_id=session_id,
+                ttft_ms=elapsed_ms,
+                first_model_token_ms=elapsed_ms,
+                path="langgraph_agent",
+                output_type=output_type,
+            )
+        if t_llm_start is None:
+            t_llm_start = now
+        t_llm_end = now
+
+    def emit_text_delta(chunk_text: str) -> None:
+        nonlocal first_model_text_delta_at
+        if not chunk_text:
+            return
+        reply_parts.append(chunk_text)
+        now = time.perf_counter()
+        if first_model_text_delta_at is None:
+            first_model_text_delta_at = now
+            if on_event is not None:
+                log_latency_event(
+                    "first_model_text_delta",
+                    session_id=session_id,
+                    first_model_text_delta_ms=(now - model_started) * 1000.0,
+                    path="langgraph_agent",
+                )
+        _notify_stream_event(
+            on_event,
+            {
+                "type": "model_text_delta",
+                "text": chunk_text,
+                "model_elapsed_ms": (now - model_started) * 1000.0,
+            },
+        )
+
+    def remember_tool_calls(message: Any) -> None:
+        for index, tool_call in enumerate(getattr(message, "tool_calls", []) or []):
+            tool_name = str(tool_call.get("name") or "unknown_tool")
+            call_id = str(
+                tool_call.get("id")
+                or f"{tool_name}:{index}:{len(pending_calls)}"
+            )
+            pending_calls[call_id] = {
+                "tool": tool_name,
+                "args": tool_call.get("args", {}) or {},
+            }
+            if call_id not in announced_tool_calls:
+                announced_tool_calls.add(call_id)
+                _notify_stream_event(
+                    on_event,
+                    {"type": "tool_start", "tool": tool_name},
+                )
+
+    member_context_token = active_member_id.set(
+        int(member_id) if member_id is not None else None
+    )
     try:
-        for update in active_graph.stream(
+        graph_stream = active_graph.stream(
             {"messages": [HumanMessage(content=text)]},
             config=config,
-            stream_mode="updates",
-        ):
-            for node_name, node_output in update.items():
-                msgs = node_output.get("messages", [])
+            stream_mode=["messages", "updates"],
+            version="v1",
+        )
+        for item in graph_stream:
+            for stream_type, stream_data in _graph_stream_parts(item):
+                if stream_type == "messages":
+                    if not isinstance(stream_data, tuple) or len(stream_data) != 2:
+                        continue
+                    message_chunk, _message_metadata = stream_data
+                    chunk_has_tool_call = bool(
+                        getattr(message_chunk, "tool_calls", None)
+                        or getattr(message_chunk, "tool_call_chunks", None)
+                    )
+                    chunk_text = _message_text(
+                        message_chunk,
+                        skip_tool_calls=True,
+                    )
+                    if chunk_text or chunk_has_tool_call:
+                        note_model_token(
+                            "tool_call" if chunk_has_tool_call and not chunk_text else "text"
+                        )
+                    if chunk_text:
+                        emit_text_delta(chunk_text)
+                    continue
 
-                if node_name == "tools":
-                    t_tool_node_start = time.perf_counter()
-                    for msg in msgs:
-                        if isinstance(msg, ToolMessage):
+                if not isinstance(stream_data, dict):
+                    continue
+                for node_name, node_output in stream_data.items():
+                    if not isinstance(node_output, dict):
+                        continue
+                    msgs = node_output.get("messages", []) or []
+                    if not isinstance(msgs, list):
+                        msgs = [msgs]
+
+                    if node_name == "tools":
+                        t_tool_node_start = time.perf_counter()
+                        for msg in msgs:
+                            if not isinstance(msg, ToolMessage):
+                                continue
                             try:
                                 result_data = json.loads(msg.content)
                             except (json.JSONDecodeError, TypeError):
@@ -1062,13 +2149,23 @@ def _run_agent_turn(
                                 _remember_provider_options(session_id, result_data)
 
                             call_meta = pending_calls.pop(msg.tool_call_id, {})
+                            if msg.tool_call_id not in announced_tool_calls:
+                                announced_tool_calls.add(msg.tool_call_id)
+                                _notify_stream_event(
+                                    on_event,
+                                    {"type": "tool_start", "tool": msg.name},
+                                )
                             tool_results.append({
-                                "tool":   msg.name,
-                                "args":   call_meta.get("args", {}),
+                                "tool": msg.name,
+                                "args": call_meta.get("args", {}),
                                 "result": result_data,
                             })
+                            _notify_stream_event(
+                                on_event,
+                                {"type": "tool_end", "tool": msg.name, "status": "success"},
+                            )
 
-                            # If authentication succeeded, record member_id for subsequent turns
+                            # If authentication succeeded, record member_id for subsequent turns.
                             if msg.name == "authenticate_member" and isinstance(result_data, dict):
                                 if result_data.get("authenticated") and result_data.get("member_id"):
                                     try:
@@ -1078,9 +2175,6 @@ def _run_agent_turn(
 
                             # Stage the first live slot when the member has
                             # explicitly asked for the earliest/first one.
-                            # This covers agents that ask for confirmation
-                            # immediately after slot lookup without calling
-                            # book_appointment until the next turn.
                             if (
                                 msg.name == "get_available_slots"
                                 and is_first_slot_selection_request(text)
@@ -1099,54 +2193,39 @@ def _run_agent_turn(
                                         slot_datetime=first_slot.get("datetime"),
                                     )
                                 except (KeyError, TypeError, ValueError):
-                                    # Leave malformed/unavailable tool output
-                                    # to the normal conversational error path.
                                     pass
 
-                            log.info("Tool %s returned %d chars",
-                                     msg.name, len(str(result_data)))
-                    t_tool_total += (time.perf_counter() - t_tool_node_start) * 1000.0
+                            log.info("Tool %s returned %d chars", msg.name, len(str(result_data)))
+                        t_tool_total += (time.perf_counter() - t_tool_node_start) * 1000.0
 
-                elif node_name == "agent":
-                    for msg in msgs:
-                        if isinstance(msg, AIMessage):
-                            if first_model_token_at is None and (
-                                msg.content or getattr(msg, "tool_calls", [])
-                            ):
-                                first_model_token_at = time.perf_counter()
-                                log_latency_event(
-                                    "first_model_token",
-                                    session_id=session_id,
-                                    ttft_ms=(first_model_token_at - model_started) * 1000.0,
-                                    path="langgraph_agent",
-                                    output_type=(
-                                        "tool_call"
-                                        if getattr(msg, "tool_calls", [])
-                                        else "text"
-                                    ),
-                                )
-                            if t_llm_start is None:
-                                t_llm_start = time.perf_counter()
-                            t_llm_end = time.perf_counter()
-                            for tc in getattr(msg, "tool_calls", []):
-                                pending_calls[tc["id"]] = {
-                                    "tool": tc["name"],
-                                    "args": tc.get("args", {}),
-                                }
-                            if not getattr(msg, "tool_calls", []) and msg.content:
-                                if isinstance(msg.content, list):
-                                    reply_text = "".join(
-                                        b.get("text", "") if isinstance(b, dict) else str(b)
-                                        for b in msg.content
+                    elif node_name == "agent":
+                        for msg in msgs:
+                            if not isinstance(msg, AIMessage):
+                                continue
+                            tool_calls = getattr(msg, "tool_calls", []) or []
+                            if tool_calls:
+                                note_model_token("tool_call")
+                                remember_tool_calls(msg)
+                                continue
+                            full_text = _message_text(msg)
+                            if full_text:
+                                note_model_token("text")
+                                emitted_text = "".join(reply_parts)
+                                if full_text != emitted_text:
+                                    delta = (
+                                        full_text[len(emitted_text):]
+                                        if full_text.startswith(emitted_text)
+                                        else full_text
                                     )
-                                else:
-                                    reply_text = str(msg.content)
+                                    emit_text_delta(delta)
 
     except Exception as exc:
+        model_error_ms = (time.perf_counter() - model_started) * 1000.0
         log_latency_event(
             "model_complete",
             session_id=session_id,
-            duration_ms=(time.perf_counter() - model_started) * 1000.0,
+            duration_ms=model_error_ms,
+            model_complete_ms=model_error_ms,
             status="error",
             path="langgraph_agent",
         )
@@ -1165,9 +2244,12 @@ def _run_agent_turn(
                 detail=f"Agent tool error: {err_str[:300]}",
             )
         raise
+    finally:
+        active_member_id.reset(member_context_token)
 
-    # Clean any stray markdown formatting, asterisks, and non-standard unicode punctuation for TTS compatibility
-    import re
+    reply_text = "".join(reply_parts)
+    # Clean stray markdown formatting and non-standard punctuation for the
+    # spoken transcript while preserving the complete accumulated response.
     if reply_text:
         reply_text = (
             reply_text.replace("\u2011", "-")
@@ -1184,30 +2266,429 @@ def _run_agent_turn(
         reply_text = re.sub(r"^#+\s*", "", reply_text, flags=re.MULTILINE)
         reply_text = re.sub(r" +", " ", reply_text).strip()
 
+    model_ms = round((time.perf_counter() - model_started) * 1000.0, 2)
     llm_ms = (
         round((t_llm_end - t_llm_start) * 1000.0, 2)
-        if t_llm_start and t_llm_end
-        else 0.0
+        if t_llm_start is not None and t_llm_end is not None
+        else model_ms
     )
-    model_ms = round((time.perf_counter() - model_started) * 1000.0, 2)
+    first_model_token_ms = round(
+        (first_model_token_at - model_started) * 1000.0
+        if first_model_token_at is not None
+        else model_ms,
+        2,
+    )
+    first_model_text_delta_ms = round(
+        (first_model_text_delta_at - model_started) * 1000.0
+        if first_model_text_delta_at is not None
+        else 0.0,
+        2,
+    )
     log_latency_event(
         "model_complete",
         session_id=session_id,
         duration_ms=model_ms,
+        model_complete_ms=model_ms,
         status="success",
         path="langgraph_agent",
     )
-    timing = {
+    return reply_text, tool_results, {
         "llm_ms": llm_ms,
-        "ttft_ms": round(
-            (first_model_token_at - model_started) * 1000.0
-            if first_model_token_at is not None
-            else model_ms,
-            2,
-        ),
+        "ttft_ms": first_model_token_ms,
         "tool_ms": round(t_tool_total, 2),
+        "first_model_token_ms": first_model_token_ms,
+        "first_model_text_delta_ms": first_model_text_delta_ms,
+        "model_complete_ms": model_ms,
     }
-    return reply_text, tool_results, timing
+
+
+def _supports_stream_callback(func: Callable[..., Any]) -> bool:
+    """Return whether a turn runner accepts the streaming event callback."""
+    try:
+        parameters = inspect.signature(func).parameters.values()
+    except (TypeError, ValueError):
+        return True
+    return any(parameter.name == "on_event" for parameter in parameters)
+
+
+def _sse_event(payload: dict[str, Any]) -> str:
+    return f"data: {json.dumps(payload, default=str)}\n\n"
+
+
+def _run_in_client_timezone(
+    client_timezone: str | None,
+    callback: Callable[..., Any],
+    *args: Any,
+    **kwargs: Any,
+) -> Any:
+    """Run one non-streaming operation with client-local display formatting."""
+    timezone_token = set_display_timezone(client_timezone)
+    try:
+        return callback(*args, **kwargs)
+    finally:
+        reset_display_timezone(timezone_token)
+
+
+def _stream_model_route_response(
+    *,
+    body: MessageRequest,
+    request_started: float,
+    stream_turn_id: str,
+    db_pk: int,
+    routing_state: AgentSessionState,
+    decision: IntentDecision,
+    pre_turn_results: list[dict],
+    procedure_code: str | None,
+    routing_ms: float,
+    db_ms: float,
+    rag_route: Any | None = None,
+) -> StreamingResponse:
+    """Create an SSE response whose worker forwards model chunks immediately."""
+    rag_used = rag_route is not None
+
+    def turn_runner(on_event: Callable[[dict[str, Any]], None]):
+        if rag_used:
+            return _run_direct_rag_turn(
+                body.text,
+                body.session_id,
+                rag_route,
+                procedure_code=procedure_code,
+                on_event=on_event,
+            )
+        return _run_agent_turn(
+            body.text,
+            body.session_id,
+            procedure_code=procedure_code,
+            on_event=on_event,
+        )
+
+    def event_generator():
+        nonlocal decision
+        stream_started = time.perf_counter()
+        log_latency_event(
+            "response_stream_start",
+            session_id=body.session_id,
+            turn_id=stream_turn_id,
+            duration_ms=(stream_started - request_started) * 1000.0,
+            status="success",
+            path="stream",
+        )
+        if rag_used:
+            yield _sse_event({"type": "status", "status": "checking_plan"})
+        yield _sse_event({"type": "status", "status": "model_generating"})
+
+        event_queue: Queue[tuple[str, Any]] = Queue()
+        worker_tools: list[dict] = []
+
+        def receive_event(event: dict[str, Any]) -> None:
+            event_queue.put(("event", event))
+
+        def worker() -> None:
+            timezone_token = set_display_timezone(body.client_timezone)
+            session_token = active_session_id.set(body.session_id)
+            tools_token = current_turn_tools.set(worker_tools)
+            turn_token = current_turn_id.set(stream_turn_id)
+            try:
+                event_queue.put(("result", turn_runner(receive_event)))
+            except BaseException as exc:  # propagate through the SSE boundary
+                event_queue.put(("error", exc))
+            finally:
+                active_session_id.reset(session_token)
+                current_turn_tools.reset(tools_token)
+                current_turn_id.reset(turn_token)
+                reset_display_timezone(timezone_token)
+
+        worker_thread = Thread(
+            target=worker,
+            name=f"uhc-agent-stream-{stream_turn_id}",
+            daemon=True,
+        )
+        worker_thread.start()
+
+        first_text_ms: float | None = None
+        emitted_model_delta = False
+        turn_result: Any = None
+        stream_error: BaseException | None = None
+        try:
+            while True:
+                kind, value = event_queue.get()
+                if kind == "event":
+                    event = dict(value)
+                    event_type = event.get("type")
+                    if event_type == "model_text_delta":
+                        text_delta = str(event.get("text") or "")
+                        if not text_delta:
+                            continue
+                        emitted_model_delta = True
+                        if first_text_ms is None:
+                            first_text_ms = round(
+                                (time.perf_counter() - request_started) * 1000.0,
+                                2,
+                            )
+                            log_latency_event(
+                                "first_text",
+                                session_id=body.session_id,
+                                turn_id=stream_turn_id,
+                                duration_ms=first_text_ms,
+                                status="success",
+                                path="stream",
+                                source="model_text_delta",
+                            )
+                        # Internal timing fields stay in analytics/metadata;
+                        # clients receive only safe event data.
+                        client_event = {
+                            key: event[key]
+                            for key in ("type", "text")
+                            if key in event
+                        }
+                        yield _sse_event(client_event)
+                        # Preserve the established stream event for clients
+                        # that already consume text_delta.
+                        yield _sse_event({"type": "text_delta", "text": text_delta})
+                    elif event_type in {"tool_start", "tool_end"}:
+                        # Tool arguments/results are intentionally not exposed
+                        # on the speech event; only lifecycle metadata travels.
+                        yield _sse_event({
+                            key: event[key]
+                            for key in ("type", "tool", "status")
+                            if key in event
+                        })
+                    elif event_type == "status":
+                        yield _sse_event(event)
+                    continue
+                if kind == "error":
+                    stream_error = value
+                    break
+                turn_result = value
+                break
+        finally:
+            # The worker normally exits before the result is consumed.  Keep
+            # the join bounded so an aborted client cannot pin the request.
+            worker_thread.join(timeout=0.1)
+
+        if stream_error is not None:
+            log_latency_event(
+                "response_complete",
+                session_id=body.session_id,
+                turn_id=stream_turn_id,
+                duration_ms=(time.perf_counter() - request_started) * 1000.0,
+                status="error",
+                path="stream",
+                rag_used=rag_used,
+            )
+            yield _sse_event({
+                "type": "error",
+                "message": "The agent could not complete this response.",
+            })
+            yield "data: [DONE]\n\n"
+            return
+
+        if rag_used:
+            reply_text, turn_tool_results, turn_timing, rag_result = turn_result
+        else:
+            reply_text, turn_tool_results, turn_timing = turn_result
+            rag_result = None
+
+        # Compatibility for provider wrappers that expose invoke() but do not
+        # produce text chunks. Production LangGraph uses messages mode above;
+        # this fallback still preserves the old event contract.
+        if not emitted_model_delta and reply_text:
+            fallback_text = str(reply_text)
+            first_text_ms = round(
+                (time.perf_counter() - request_started) * 1000.0,
+                2,
+            )
+            log_latency_event(
+                "first_text",
+                session_id=body.session_id,
+                turn_id=stream_turn_id,
+                duration_ms=first_text_ms,
+                status="success",
+                path="stream",
+                source="model_fallback",
+            )
+            yield _sse_event({"type": "model_text_delta", "text": fallback_text})
+            yield _sse_event({"type": "text_delta", "text": fallback_text})
+
+        reply_text = _run_in_client_timezone(
+            body.client_timezone,
+            normalize_datetime_text,
+            str(reply_text or ""),
+        )
+        provider_options_for_response: list[dict[str, Any]] = []
+        if not rag_used and routing_state.authenticated:
+            turn_tool_results = [
+                item
+                for item in turn_tool_results
+                if item.get("tool") != "authenticate_member"
+            ]
+            reply_text = _guard_post_auth_reply(
+                reply_text,
+                body.text,
+                body.session_id,
+            )
+
+        if not rag_used:
+            provider_options_from_turn = _provider_options_from_results(turn_tool_results)
+            same_turn_provider = resolve_provider_choice(
+                body.text,
+                provider_options_from_turn,
+            )
+            if same_turn_provider is not None:
+                provider, slots, _updated = _run_in_client_timezone(
+                    body.client_timezone,
+                    _select_provider_and_slots,
+                    body.session_id,
+                    db_pk,
+                    routing_state,
+                    int(same_turn_provider["provider_id"]),
+                )
+                reply_text = (
+                    f"I selected {provider['name']}. Choose an available appointment time."
+                )
+                turn_tool_results = [
+                    item
+                    for item in turn_tool_results
+                    if item.get("tool") == "find_innetwork_providers"
+                ] + [{
+                    "tool": "get_available_slots",
+                    "args": {
+                        "provider_id": provider["provider_id"],
+                        "provider_name": provider["name"],
+                    },
+                    "result": slots,
+                }]
+                decision = IntentDecision(
+                    "slot_search",
+                    1.0,
+                    reason="explicit provider choice",
+                )
+            else:
+                provider_options_for_response = _provider_choice_required(
+                    routing_state,
+                    turn_tool_results,
+                )
+            if provider_options_for_response:
+                reply_text = _provider_selection_prompt(provider_options_for_response)
+                decision = IntentDecision(
+                    "provider_search",
+                    1.0,
+                    reason="provider choice required",
+                )
+
+        tool_results = pre_turn_results + turn_tool_results
+        if first_text_ms is None:
+            first_text_ms = round(
+                (time.perf_counter() - request_started) * 1000.0,
+                2,
+            )
+            log_latency_event(
+                "first_text",
+                session_id=body.session_id,
+                turn_id=stream_turn_id,
+                duration_ms=first_text_ms,
+                status="success",
+                path="stream",
+                source="completed_response",
+            )
+
+        sources = _rag_sources(rag_result) if rag_result is not None else []
+        for source in sources:
+            yield _sse_event({"type": "source", "source": source})
+
+        structured_data = (
+            {"type": "find_innetwork_providers", "data": provider_options_for_response}
+            if provider_options_for_response
+            else _pick_structured_data(tool_results)
+        )
+        _update_auth_stage(
+            body.session_id,
+            body.text,
+            tool_results,
+            current_stage=routing_state.auth_stage or "awaiting_ssn",
+        )
+        state = _sync_state_after_turn(
+            db_pk,
+            routing_state,
+            decision,
+            body.text,
+            tool_results,
+        )
+
+        # Keep a complete, normalized reply available for transcript and
+        # testing even though model_text_delta events were already delivered.
+        try:
+            _append_to_transcript(
+                db_pk,
+                body.text,
+                reply_text,
+                tool_results,
+                auth_stage=state.auth_stage,
+            )
+        except Exception:
+            log.exception("Failed to persist streamed transcript")
+
+        stream_timing = {
+            "db_ms": round(float(db_ms), 2),
+            "routing_ms": round(float(routing_ms), 2),
+            "llm_ms": round(float(turn_timing.get("llm_ms", 0.0)), 2),
+            "tool_ms": round(float(turn_timing.get("tool_ms", 0.0)), 2),
+            "ttft_ms": round(float(turn_timing.get("ttft_ms", 0.0)), 2),
+            "first_model_token_ms": round(
+                float(turn_timing.get("first_model_token_ms", turn_timing.get("ttft_ms", 0.0))),
+                2,
+            ),
+            "first_model_text_delta_ms": round(
+                float(turn_timing.get("first_model_text_delta_ms", 0.0)),
+                2,
+            ),
+            "model_complete_ms": round(
+                float(turn_timing.get("model_complete_ms", turn_timing.get("llm_ms", 0.0))),
+                2,
+            ),
+            "first_text_ms": first_text_ms,
+            "total_backend_ms": round(
+                (time.perf_counter() - request_started) * 1000.0,
+                2,
+            ),
+            **{
+                key: round(float(turn_timing[key]), 2)
+                for key in ("rag_ms", "embedding_ms", "retrieval_ms")
+                if key in turn_timing
+            },
+        }
+        metadata = {
+            "intent": decision.intent,
+            "reply_text": reply_text,
+            "session_state": _public_session_state(state),
+            "ui_actions": _ui_actions_for(state),
+            "safety_flags": [],
+            "rag_used": rag_used,
+            "sources": sources,
+            "timing": stream_timing,
+        }
+        if rag_used and not sources:
+            yield _sse_event({"type": "status", "status": "plan_check_complete"})
+        if structured_data:
+            yield _sse_event({"type": "structured_data", "data": structured_data})
+        yield _sse_event({"type": "metadata", **metadata})
+        # Preserve the legacy full-response token event for existing clients.
+        yield _sse_event({"type": "token", "content": reply_text})
+        yield _sse_event({"type": "done", **metadata})
+        yield "data: [DONE]\n\n"
+        log_latency_event(
+            "response_complete",
+            session_id=body.session_id,
+            turn_id=stream_turn_id,
+            duration_ms=(time.perf_counter() - request_started) * 1000.0,
+            status="success",
+            path="stream",
+            rag_used=rag_used,
+            first_text_ms=first_text_ms,
+            model_complete_ms=stream_timing["model_complete_ms"],
+        )
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
 
 
 # ---------------------------------------------------------------------------
@@ -1441,6 +2922,85 @@ def agent_analytics():
     }
 
 
+@app.post("/agent/tts", response_model=TtsResponse)
+def agent_tts(body: TtsRequest):
+    """Synthesize Google Cloud TTS without delaying the agent response.
+
+    Fast paths and RAG responses intentionally return text before this network
+    call completes. The frontend requests the audio immediately afterward and
+    only uses browser speech if Google Cloud TTS is unavailable.
+    """
+    text = body.text.strip()
+    if not text:
+        raise HTTPException(status_code=422, detail="text must not be empty")
+
+    started = time.perf_counter()
+    reset_last_tts_metrics()
+    tts_bytes = synthesize_speech(text)
+    tts_ms = round((time.perf_counter() - started) * 1000.0, 2)
+    tts_metrics = get_last_tts_metrics()
+    if not tts_metrics.get("recorded"):
+        # Keep tests and alternate local adapters compatible with the legacy
+        # bytes-only synthesize_speech contract.
+        tts_metrics.update(
+            {
+                "tts_lookup_ms": 0.0,
+                "tts_api_ms": tts_ms if tts_bytes else 0.0,
+                "tts_ms": tts_ms,
+                "external_api_calls": 1 if tts_bytes else 0,
+            }
+        )
+    if not tts_bytes:
+        log_latency_event(
+            "tts_request_end",
+            session_id=body.session_id,
+            turn_id=body.turn_id,
+            duration_ms=tts_ms,
+            status="fallback_browser",
+            path="tts",
+            tts_lookup_ms=round(float(tts_metrics.get("tts_lookup_ms", 0.0)), 2),
+            tts_api_ms=round(float(tts_metrics.get("tts_api_ms", 0.0)), 2),
+            total_backend_ms=tts_ms,
+            cache_hit=bool(tts_metrics.get("cache_hit", False)),
+            cacheable=bool(tts_metrics.get("cacheable", False)),
+            external_api_calls=int(tts_metrics.get("external_api_calls", 0)),
+        )
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "TTS_UNAVAILABLE",
+                "message": "Google Cloud TTS is unavailable.",
+            },
+        )
+
+    log_latency_event(
+        "tts_request_end",
+        session_id=body.session_id,
+        turn_id=body.turn_id,
+        duration_ms=tts_ms,
+        status="success",
+        path="tts",
+        tts_lookup_ms=round(float(tts_metrics.get("tts_lookup_ms", 0.0)), 2),
+        tts_api_ms=round(float(tts_metrics.get("tts_api_ms", 0.0)), 2),
+        total_backend_ms=tts_ms,
+        cache_hit=bool(tts_metrics.get("cache_hit", False)),
+        cacheable=bool(tts_metrics.get("cacheable", False)),
+        external_api_calls=int(tts_metrics.get("external_api_calls", 0)),
+    )
+    return TtsResponse(
+        audio_content=base64.b64encode(tts_bytes).decode("ascii"),
+        timing={
+            "tts_lookup_ms": round(float(tts_metrics.get("tts_lookup_ms", 0.0)), 2),
+            "tts_api_ms": round(float(tts_metrics.get("tts_api_ms", 0.0)), 2),
+            "tts_ms": tts_ms,
+            "total_backend_ms": tts_ms,
+        },
+        cache_hit=bool(tts_metrics.get("cache_hit", False)),
+        cacheable=bool(tts_metrics.get("cacheable", False)),
+        external_api_calls=int(tts_metrics.get("external_api_calls", 0)),
+    )
+
+
 @app.post("/agent/message", response_model=MessageResponse)
 def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
     """
@@ -1456,11 +3016,13 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
 
     request_started = time.perf_counter()
     emergency = detect_emergency(body.text)
+    t_timezone_token = set_display_timezone(body.client_timezone)
     t_sess_token  = active_session_id.set(body.session_id)
     t_tools_token = current_turn_tools.set([])
     turn_id       = new_turn_id()
     t_tid_token   = current_turn_id.set(turn_id)
     rag_used = False
+    skip_cloud_tts = False
     sources: list[dict[str, Any]] = []
     log_latency_event(
         "request_received",
@@ -1511,6 +3073,12 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
                 safety_flags=["emergency_detected"],
                 timing={"total_duration_ms": emergency_duration_ms},
             )
+
+        # Pure greetings do not require a session lookup, an LLM, or a
+        # synchronous TTS call. The frontend requests Google Cloud TTS after
+        # receiving this immediate response.
+        if is_simple_greeting(body.text):
+            return _fast_greeting_response(body, turn_id, request_started)
 
         t_start = request_started
 
@@ -1573,6 +3141,10 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
         direct_handoff = decision.intent == "live_agent"
         direct_provider_selection: dict[str, Any] | None = None
         direct_provider_clarification = False
+        direct_provider_search: dict[str, str] | None = None
+        direct_verification_status = False
+        direct_symptom_turn = False
+        direct_first_slot = False
         provider_options_for_response: list[dict[str, Any]] = []
         if direct_handoff:
             pre_turn_results.append({
@@ -1627,6 +3199,36 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
                     dict(provider) for provider in routing_state.provider_options
                 ]
 
+        if (
+            routing_state.authenticated
+            and not direct_handoff
+            and not routing_state.provider_options
+            and decision.intent == "provider_search"
+        ):
+            direct_provider_search = _resolve_provider_search_request(
+                body.text, routing_state
+            )
+        direct_verification_status = (
+            routing_state.authenticated
+            and _is_verification_status_question(body.text)
+        )
+        direct_symptom_turn = (
+            routing_state.authenticated
+            and decision.intent == "symptom_routing"
+        )
+        direct_first_slot = (
+            routing_state.authenticated
+            and routing_state.current_step == "pick_time"
+            and routing_state.selected_provider_id is not None
+            and is_first_slot_selection_request(body.text)
+        )
+        direct_slot_selection = (
+            routing_state.authenticated
+            and routing_state.current_step == "pick_time"
+            and routing_state.selected_provider_id is not None
+            and _looks_like_slot_selection(body.text)
+        )
+
         # P0 transaction guard: explicit confirmation is handled without an
         # LLM interpretation and calls the existing DB tool exactly once.
         if direct_provider_selection is not None:
@@ -1651,6 +3253,7 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
             response_intent = "slot_search"
             turn_timing = {"llm_ms": 0.0, "tool_ms": 0.0}
             agent_turn_ms = 0.0
+            skip_cloud_tts = True
         elif direct_provider_clarification:
             reply_text = _provider_selection_prompt(provider_options_for_response)
             tool_results = [{
@@ -1667,6 +3270,78 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
             response_intent = "provider_search"
             turn_timing = {"llm_ms": 0.0, "tool_ms": 0.0}
             agent_turn_ms = 0.0
+            skip_cloud_tts = True
+        elif direct_provider_search is not None:
+            t0_agent = time.perf_counter()
+            specialty = direct_provider_search["specialty"]
+            city = direct_provider_search["city"]
+            providers = _find_innetwork_providers(specialty, city)
+            tool_results = pre_turn_results + [{
+                "tool": "find_innetwork_providers",
+                "args": {"specialty": specialty, "city": city},
+                "result": providers,
+            }]
+            provider_options_for_response = [dict(provider) for provider in providers]
+            reply_text = (
+                _provider_selection_prompt(provider_options_for_response)
+                if provider_options_for_response
+                else "I could not find an in-network provider for that specialty and location. Please try another location or ask for a representative."
+            )
+            turn_timing = {
+                "llm_ms": 0.0,
+                "ttft_ms": 0.0,
+                "tool_ms": (time.perf_counter() - t0_agent) * 1000.0,
+            }
+            agent_turn_ms = (time.perf_counter() - t0_agent) * 1000.0
+            response_intent = "provider_search"
+            skip_cloud_tts = True
+        elif direct_verification_status:
+            reply_text = "Yes, your membership is verified. How can I help with your benefits?"
+            tool_results = pre_turn_results
+            turn_timing = {"llm_ms": 0.0, "ttft_ms": 0.0, "tool_ms": 0.0}
+            agent_turn_ms = 0.0
+            response_intent = "general_help"
+            skip_cloud_tts = True
+        elif direct_symptom_turn:
+            reply_text, symptom_tool_results, turn_timing = _run_deterministic_symptom_turn(
+                body.session_id,
+                body.text,
+            )
+            tool_results = pre_turn_results + symptom_tool_results
+            agent_turn_ms = float(turn_timing.get("tool_ms", 0.0))
+            skip_cloud_tts = True
+        elif direct_slot_selection:
+            reply_text, slot_tool_results, turn_timing = _run_deterministic_slot_selection_turn(
+                body.session_id,
+                body.text,
+                routing_state,
+            )
+            tool_results = pre_turn_results + slot_tool_results
+            slot_selected = any(
+                item.get("tool") == "book_appointment"
+                for item in slot_tool_results
+            )
+            decision = IntentDecision(
+                "booking_request" if slot_selected else "slot_search",
+                1.0,
+                reason=(
+                    "explicit appointment time choice"
+                    if slot_selected
+                    else "appointment time did not match an offered slot"
+                ),
+            )
+            response_intent = decision.intent
+            agent_turn_ms = float(turn_timing.get("tool_ms", 0.0))
+            skip_cloud_tts = True
+        elif direct_first_slot:
+            reply_text, slot_tool_results, turn_timing = _run_first_slot_selection_turn(
+                body.session_id,
+                routing_state,
+            )
+            tool_results = pre_turn_results + slot_tool_results
+            agent_turn_ms = float(turn_timing.get("tool_ms", 0.0))
+            response_intent = "booking_request"
+            skip_cloud_tts = True
         elif direct_clarification:
             if procedure_resolution.get("ambiguous"):
                 reply_text = (
@@ -1679,6 +3354,32 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
             tool_results = pre_turn_results
             turn_timing = {"llm_ms": 0.0, "tool_ms": 0.0}
             agent_turn_ms = 0.0
+            skip_cloud_tts = True
+        elif not routing_state.authenticated and decision.intent == "auth":
+            reply_text, tool_results, routing_state, auth_tool_ms = _deterministic_auth_turn(
+                body.session_id,
+                body.text,
+                routing_state,
+            )
+            turn_timing = {"llm_ms": 0.0, "ttft_ms": 0.0, "tool_ms": auth_tool_ms}
+            agent_turn_ms = 0.0
+            skip_cloud_tts = True
+        elif (
+            routing_state.authenticated
+            and not rag_route.use_rag
+            and decision.intent in {"coverage_check", "cost_estimate"}
+            and procedure_code
+        ):
+            t0_agent = time.perf_counter()
+            direct_reply, benefit_tool_results, turn_timing = _run_structured_benefit_turn(
+                body.session_id,
+                decision.intent,
+                procedure_code,
+            )
+            reply_text = direct_reply
+            tool_results = pre_turn_results + benefit_tool_results
+            agent_turn_ms = (time.perf_counter() - t0_agent) * 1000.0
+            skip_cloud_tts = True
         elif rag_route.use_rag:
             t0_agent = time.perf_counter()
             direct_reply, rag_tool_results, turn_timing, rag_result = _run_direct_rag_turn(
@@ -1692,6 +3393,9 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
             agent_turn_ms = (time.perf_counter() - t0_agent) * 1000.0
             rag_used = True
             sources = _rag_sources(rag_result)
+            # Defer Google Cloud TTS to the frontend's /agent/tts request so
+            # the RAG answer is not blocked by a second synchronous round trip.
+            skip_cloud_tts = True
         elif direct_handoff:
             reply_text = (
                 "I can connect you with a representative. This prototype does not "
@@ -1700,6 +3404,7 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
             tool_results = pre_turn_results
             turn_timing = {"llm_ms": 0.0, "tool_ms": 0.0}
             agent_turn_ms = 0.0
+            skip_cloud_tts = True
         elif pending and (
             body.confirmed or is_explicit_booking_confirmation(body.text)
         ):
@@ -1738,6 +3443,7 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
             }]
             turn_timing = {"llm_ms": 0.0, "tool_ms": 0.0}
             response_intent = "booking_confirmation"
+            skip_cloud_tts = True
         else:
             # 2. Run the agent turn. The wrapped booking tool can only return a
             # confirmation-required result until this branch is reached.
@@ -1747,6 +3453,17 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
                 body.session_id,
                 procedure_code=procedure_code,
             )
+            if routing_state.authenticated:
+                agent_tool_results = [
+                    item
+                    for item in agent_tool_results
+                    if item.get("tool") != "authenticate_member"
+                ]
+                reply_text = _guard_post_auth_reply(
+                    reply_text,
+                    body.text,
+                    body.session_id,
+                )
             provider_options_from_turn = _provider_options_from_results(agent_tool_results)
             same_turn_provider = resolve_provider_choice(
                 body.text, provider_options_from_turn
@@ -1815,13 +3532,21 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
             tool_results,
         )
 
-        # 3. Synthesize speech via Google Cloud TTS (best-effort; falls back to browser TTS on failure)
+        # 3. Synthesize speech inline for model turns. Deterministic and RAG
+        # paths set skip_cloud_tts and use /agent/tts from the frontend so
+        # first text is not delayed by this network call.
         import base64 as _b64
         audio_content: str | None = None
         tts_ms = 0.0
+        tts_lookup_ms = 0.0
+        tts_api_ms = 0.0
+        tts_cache_hit = False
+        tts_cacheable = False
+        tts_external_api_calls = 0
         effective_reply = reply_text or "(no reply generated)"
-        if effective_reply.strip():
+        if effective_reply.strip() and not skip_cloud_tts:
             t0_tts = time.perf_counter()
+            reset_last_tts_metrics()
             log_latency_event(
                 "tts_request_start",
                 session_id=body.session_id,
@@ -1829,18 +3554,37 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
             )
             tts_bytes = synthesize_speech(effective_reply)
             tts_ms = (time.perf_counter() - t0_tts) * 1000.0
+            tts_metrics = get_last_tts_metrics()
+            if not tts_metrics.get("recorded"):
+                tts_metrics.update(
+                    {
+                        "tts_lookup_ms": 0.0,
+                        "tts_api_ms": tts_ms if tts_bytes else 0.0,
+                        "external_api_calls": 1 if tts_bytes else 0,
+                    }
+                )
+            tts_lookup_ms = round(float(tts_metrics.get("tts_lookup_ms", 0.0)), 2)
+            tts_api_ms = round(float(tts_metrics.get("tts_api_ms", 0.0)), 2)
+            tts_cache_hit = bool(tts_metrics.get("cache_hit", False))
+            tts_cacheable = bool(tts_metrics.get("cacheable", False))
+            tts_external_api_calls = int(tts_metrics.get("external_api_calls", 0))
             log_latency_event(
                 "tts_request_end",
                 session_id=body.session_id,
                 duration_ms=tts_ms,
                 status="success" if tts_bytes else "fallback_browser",
                 path="message",
+                tts_lookup_ms=tts_lookup_ms,
+                tts_api_ms=tts_api_ms,
+                cache_hit=tts_cache_hit,
+                cacheable=tts_cacheable,
+                external_api_calls=tts_external_api_calls,
             )
             if tts_bytes:
                 audio_content = _b64.b64encode(tts_bytes).decode("utf-8")
                 log.info("Cloud TTS synthesized %d bytes in %.1fms", len(tts_bytes), tts_ms)
             else:
-                log.info("Cloud TTS unavailable (%.1fms) — frontend will use browser TTS", tts_ms)
+                log.info("Cloud TTS unavailable (%.1fms) — frontend will request its fallback", tts_ms)
 
         # 4. Pick best structured_data for frontend card rendering
         structured_data = (
@@ -1852,6 +3596,7 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
         total_duration_ms = (time.perf_counter() - t_start) * 1000.0
         response_timing: dict[str, float] = {
             "db_session_ms": round(db_session_ms, 2),
+            "db_ms": round(db_session_ms, 2),
             "routing_ms": routing_ms,
             "agent_turn_ms": round(agent_turn_ms, 2),
             "llm_ms": round(float(turn_timing.get("llm_ms", 0.0)), 2),
@@ -1859,7 +3604,10 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
             "tool_ms": round(float(turn_timing.get("tool_ms", 0.0)), 2),
             "first_text_ms": first_text_ms,
             "tts_ms": round(tts_ms, 2),
+            "tts_lookup_ms": tts_lookup_ms,
+            "tts_api_ms": tts_api_ms,
             "total_duration_ms": round(total_duration_ms, 2),
+            "total_backend_ms": round(total_duration_ms, 2),
         }
         for timing_key in ("rag_ms", "embedding_ms", "retrieval_ms"):
             if timing_key in turn_timing:
@@ -1900,6 +3648,7 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
                 "tools_called": [t["tool"] for t in tool_results],
                 "tool_count": len(tool_results),
                 "db_session_ms": round(db_session_ms, 2),
+                "db_ms": round(db_session_ms, 2),
                 "agent_turn_ms": round(agent_turn_ms, 2),
                 "routing_ms": routing_ms,
                 "llm_ms":        turn_timing["llm_ms"],
@@ -1907,7 +3656,13 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
                 "tool_ms":       turn_timing["tool_ms"],
                 "first_text_ms": first_text_ms,
                 "tts_ms":         round(tts_ms, 2),
+                "tts_lookup_ms": round(tts_lookup_ms, 2),
+                "tts_api_ms": round(tts_api_ms, 2),
+                "tts_cache_hit": tts_cache_hit,
+                "tts_cacheable": tts_cacheable,
+                "tts_external_api_calls": tts_external_api_calls,
                 "total_duration_ms": round(total_duration_ms, 2),
+                "total_backend_ms": round(total_duration_ms, 2),
                 "rag_used": rag_used,
                 "input_mode": body.client_input_mode,
                 "frontend_fetch_latency_ms": (
@@ -1932,6 +3687,7 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
         )
 
         # Build response — only include audio_content if Cloud TTS succeeded
+        # Deferred paths are synthesized by the frontend through /agent/tts.
         response_kwargs: dict = {
             "reply_text": effective_reply,
             "structured_data": structured_data,
@@ -1956,10 +3712,15 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
             rag_used=rag_used,
             first_text_ms=first_text_ms,
             tts_ms=round(tts_ms, 2),
+            tts_lookup_ms=tts_lookup_ms,
+            tts_api_ms=tts_api_ms,
+            tts_cache_hit=tts_cache_hit,
+            tts_external_api_calls=tts_external_api_calls,
         )
 
         return MessageResponse(**response_kwargs)
     finally:
+        reset_display_timezone(t_timezone_token)
         active_session_id.reset(t_sess_token)
         current_turn_tools.reset(t_tools_token)
         current_turn_id.reset(t_tid_token)
@@ -1976,6 +3737,7 @@ def agent_stream(body: MessageRequest):
 
     request_started = time.perf_counter()
     emergency = detect_emergency(body.text)
+    t_timezone_token = set_display_timezone(body.client_timezone)
 
     # Prepare the response under the request context. A sync generator may be
     # resumed on another worker context by Starlette, so ContextVar tokens must
@@ -1988,6 +3750,7 @@ def agent_stream(body: MessageRequest):
     sources: list[dict[str, Any]] = []
     stream_turn_timing: dict[str, float] = {}
     routing_ms = 0.0
+    db_ms = 0.0
     first_text_ms = 0.0
     log_latency_event(
         "request_received",
@@ -2035,8 +3798,40 @@ def agent_stream(body: MessageRequest):
                 "ttft_ms": 0.0,
                 "first_text_ms": first_text_ms,
             }
+        elif is_simple_greeting(body.text):
+            fast_response = _fast_greeting_response(
+                body,
+                stream_turn_id,
+                request_started,
+                path="stream",
+            )
+            reply_text = fast_response.reply_text
+            structured_data = None
+            first_text_ms = float(fast_response.timing.get("first_text_ms", 0.0))
+            stream_turn_timing = dict(fast_response.timing)
+            routing_ms = float(fast_response.timing.get("routing_ms", 0.0))
+            metadata = {
+                "intent": fast_response.intent,
+                "session_state": fast_response.session_state,
+                "ui_actions": fast_response.ui_actions,
+                "safety_flags": [],
+                "rag_used": False,
+                "sources": [],
+                "timing": {
+                    "db_ms": 0.0,
+                    "routing_ms": routing_ms,
+                    "llm_ms": 0.0,
+                    "tool_ms": 0.0,
+                    "ttft_ms": 0.0,
+                    "first_text_ms": first_text_ms,
+                    "tts_lookup_ms": 0.0,
+                    "tts_api_ms": 0.0,
+                    "total_backend_ms": first_text_ms,
+                },
+            }
         else:
             # Keep stream session setup consistent with /agent/message.
+            db_started = time.perf_counter()
             db_pk = _get_or_create_db_session(body.session_id)
             state = _ensure_session_state(body.session_id, db_pk)
             pending = get_pending_booking(body.session_id)
@@ -2048,6 +3843,7 @@ def agent_stream(body: MessageRequest):
                     ),
                 }
             )
+            db_ms = round((time.perf_counter() - db_started) * 1000.0, 2)
             routing_started = time.perf_counter()
             log_latency_event(
                 "routing_start",
@@ -2090,6 +3886,10 @@ def agent_stream(body: MessageRequest):
             direct_handoff = decision.intent == "live_agent"
             direct_provider_selection: dict[str, Any] | None = None
             direct_provider_clarification = False
+            direct_provider_search: dict[str, str] | None = None
+            direct_verification_status = False
+            direct_symptom_turn = False
+            direct_first_slot = False
             provider_options_for_response: list[dict[str, Any]] = []
             if direct_handoff:
                 pre_turn_results.append({
@@ -2132,6 +3932,36 @@ def agent_stream(body: MessageRequest):
                         dict(provider) for provider in routing_state.provider_options
                     ]
 
+            if (
+                routing_state.authenticated
+                and not direct_handoff
+                and not routing_state.provider_options
+                and decision.intent == "provider_search"
+            ):
+                direct_provider_search = _resolve_provider_search_request(
+                    body.text, routing_state
+                )
+            direct_verification_status = (
+                routing_state.authenticated
+                and _is_verification_status_question(body.text)
+            )
+            direct_symptom_turn = (
+                routing_state.authenticated
+                and decision.intent == "symptom_routing"
+            )
+            direct_first_slot = (
+                routing_state.authenticated
+                and routing_state.current_step == "pick_time"
+                and routing_state.selected_provider_id is not None
+                and is_first_slot_selection_request(body.text)
+            )
+            direct_slot_selection = (
+                routing_state.authenticated
+                and routing_state.current_step == "pick_time"
+                and routing_state.selected_provider_id is not None
+                and _looks_like_slot_selection(body.text)
+            )
+
             if direct_provider_selection is not None:
                 provider, slots, _updated = _select_provider_and_slots(
                     body.session_id,
@@ -2164,6 +3994,72 @@ def agent_stream(body: MessageRequest):
                 decision = IntentDecision(
                     "provider_search", 1.0, reason="provider choice required"
                 )
+            elif direct_provider_search is not None:
+                t0_provider = time.perf_counter()
+                specialty = direct_provider_search["specialty"]
+                city = direct_provider_search["city"]
+                providers = _find_innetwork_providers(specialty, city)
+                tool_results = pre_turn_results + [{
+                    "tool": "find_innetwork_providers",
+                    "args": {"specialty": specialty, "city": city},
+                    "result": providers,
+                }]
+                provider_options_for_response = [dict(provider) for provider in providers]
+                reply_text = (
+                    _provider_selection_prompt(provider_options_for_response)
+                    if provider_options_for_response
+                    else "I could not find an in-network provider for that specialty and location. Please try another location or ask for a representative."
+                )
+                stream_turn_timing = {
+                    "llm_ms": 0.0,
+                    "ttft_ms": 0.0,
+                    "tool_ms": (time.perf_counter() - t0_provider) * 1000.0,
+                }
+                decision = IntentDecision(
+                    "provider_search", 1.0, reason="explicit provider search"
+                )
+            elif direct_verification_status:
+                reply_text = "Yes, your membership is verified. How can I help with your benefits?"
+                tool_results = pre_turn_results
+                stream_turn_timing = {"llm_ms": 0.0, "ttft_ms": 0.0, "tool_ms": 0.0}
+                decision = IntentDecision(
+                    "general_help", 1.0, reason="verification status"
+                )
+            elif direct_symptom_turn:
+                reply_text, symptom_tool_results, stream_turn_timing = _run_deterministic_symptom_turn(
+                    body.session_id,
+                    body.text,
+                )
+                tool_results = pre_turn_results + symptom_tool_results
+            elif direct_slot_selection:
+                reply_text, slot_tool_results, stream_turn_timing = _run_deterministic_slot_selection_turn(
+                    body.session_id,
+                    body.text,
+                    routing_state,
+                )
+                tool_results = pre_turn_results + slot_tool_results
+                slot_selected = any(
+                    item.get("tool") == "book_appointment"
+                    for item in slot_tool_results
+                )
+                decision = IntentDecision(
+                    "booking_request" if slot_selected else "slot_search",
+                    1.0,
+                    reason=(
+                        "explicit appointment time choice"
+                        if slot_selected
+                        else "appointment time did not match an offered slot"
+                    ),
+                )
+            elif direct_first_slot:
+                reply_text, slot_tool_results, stream_turn_timing = _run_first_slot_selection_turn(
+                    body.session_id,
+                    routing_state,
+                )
+                tool_results = pre_turn_results + slot_tool_results
+                decision = IntentDecision(
+                    "booking_request", 1.0, reason="first available slot request"
+                )
             elif direct_clarification:
                 if procedure_resolution.get("ambiguous"):
                     reply_text = (
@@ -2175,17 +4071,44 @@ def agent_stream(body: MessageRequest):
                     reply_text = "Which specific procedure would you like me to check?"
                 tool_results = pre_turn_results
                 structured_data = _pick_structured_data(tool_results)
-            elif rag_route.use_rag:
-                direct_reply, rag_tool_results, stream_turn_timing, rag_result = _run_direct_rag_turn(
-                    body.text,
+            elif not routing_state.authenticated and decision.intent == "auth":
+                reply_text, tool_results, routing_state, auth_tool_ms = _deterministic_auth_turn(
                     body.session_id,
-                    rag_route,
-                    procedure_code=procedure_code,
+                    body.text,
+                    routing_state,
+                )
+                stream_turn_timing = {
+                    "llm_ms": 0.0,
+                    "ttft_ms": 0.0,
+                    "tool_ms": auth_tool_ms,
+                }
+            elif (
+                routing_state.authenticated
+                and not rag_route.use_rag
+                and decision.intent in {"coverage_check", "cost_estimate"}
+                and procedure_code
+            ):
+                direct_reply, benefit_tool_results, stream_turn_timing = _run_structured_benefit_turn(
+                    body.session_id,
+                    decision.intent,
+                    procedure_code,
                 )
                 reply_text = direct_reply
-                tool_results = pre_turn_results + rag_tool_results
-                rag_used = True
-                sources = _rag_sources(rag_result)
+                tool_results = pre_turn_results + benefit_tool_results
+            elif rag_route.use_rag:
+                return _stream_model_route_response(
+                    body=body,
+                    request_started=request_started,
+                    stream_turn_id=stream_turn_id,
+                    db_pk=db_pk,
+                    routing_state=routing_state,
+                    decision=decision,
+                    pre_turn_results=pre_turn_results,
+                    procedure_code=procedure_code,
+                    routing_ms=routing_ms,
+                    db_ms=db_ms,
+                    rag_route=rag_route,
+                )
             elif direct_handoff:
                 reply_text = (
                     "I can connect you with a representative. This prototype does not "
@@ -2228,6 +4151,19 @@ def agent_stream(body: MessageRequest):
                     "result": booking_result,
                 }]
             else:
+                if _supports_stream_callback(_run_agent_turn):
+                    return _stream_model_route_response(
+                        body=body,
+                        request_started=request_started,
+                        stream_turn_id=stream_turn_id,
+                        db_pk=db_pk,
+                        routing_state=routing_state,
+                        decision=decision,
+                        pre_turn_results=pre_turn_results,
+                        procedure_code=procedure_code,
+                        routing_ms=routing_ms,
+                        db_ms=db_ms,
+                    )
                 # _run_agent_turn returns (reply, tools, timing); the timing
                 # value was previously omitted here and caused tuple-unpack
                 # failures for every stream request.
@@ -2236,6 +4172,17 @@ def agent_stream(body: MessageRequest):
                     body.session_id,
                     procedure_code=procedure_code,
                 )
+                if routing_state.authenticated:
+                    agent_tool_results = [
+                        item
+                        for item in agent_tool_results
+                        if item.get("tool") != "authenticate_member"
+                    ]
+                    reply_text = _guard_post_auth_reply(
+                        reply_text,
+                        body.text,
+                        body.session_id,
+                    )
                 provider_options_from_turn = _provider_options_from_results(agent_tool_results)
                 same_turn_provider = resolve_provider_choice(
                     body.text, provider_options_from_turn
@@ -2322,6 +4269,7 @@ def agent_stream(body: MessageRequest):
                 },
             }
     finally:
+        reset_display_timezone(t_timezone_token)
         active_session_id.reset(t_sess_token)
         current_turn_tools.reset(t_tools_token)
         current_turn_id.reset(t_tid_token)
@@ -2490,7 +4438,7 @@ def _select_provider_and_slots(
 @app.post("/agent/action/select-provider", response_model=MessageResponse)
 def select_provider_action(body: ProviderActionRequest):
     """Select a provider card and return fresh appointment slots without an LLM."""
-    with _action_context(body.session_id) as turn_id:
+    with _action_context(body.session_id, body.client_timezone) as turn_id:
         db_pk, state = _require_action_state(body.session_id)
         provider, slots, updated = _select_provider_and_slots(
             body.session_id, db_pk, state, body.provider_id
@@ -2513,7 +4461,7 @@ def select_provider_action(body: ProviderActionRequest):
 @app.post("/agent/action/select-slot", response_model=MessageResponse)
 def select_slot_action(body: SlotActionRequest):
     """Select a fresh slot and create a pending, unconfirmed booking."""
-    with _action_context(body.session_id) as turn_id:
+    with _action_context(body.session_id, body.client_timezone) as turn_id:
         db_pk, state = _require_action_state(body.session_id)
         provider_id = state.selected_provider_id
         if provider_id is None:
@@ -2597,7 +4545,7 @@ def select_slot_action(body: SlotActionRequest):
 @app.post("/agent/action/confirm-booking", response_model=MessageResponse)
 def confirm_booking_action(body: BookingActionRequest):
     """Confirm and execute exactly the pending booking, without LLM interpretation."""
-    with _action_context(body.session_id) as turn_id:
+    with _action_context(body.session_id, body.client_timezone) as turn_id:
         db_pk, state = _require_action_state(body.session_id)
         pending = get_pending_booking(body.session_id)
         if not pending:
@@ -2662,7 +4610,7 @@ def confirm_booking_action(body: BookingActionRequest):
 @app.post("/agent/action/change-time", response_model=MessageResponse)
 def change_time_action(body: BookingActionRequest):
     """Clear the pending slot while retaining the selected provider."""
-    with _action_context(body.session_id) as turn_id:
+    with _action_context(body.session_id, body.client_timezone) as turn_id:
         db_pk, state = _require_action_state(body.session_id)
         clear_pending_booking(body.session_id)
         updated = clear_pending_booking_state(body.session_id)
@@ -2681,7 +4629,7 @@ def change_time_action(body: BookingActionRequest):
 @app.post("/agent/action/cancel-booking", response_model=MessageResponse)
 def cancel_booking_action(body: BookingActionRequest):
     """Cancel a pending selection without touching appointment records."""
-    with _action_context(body.session_id) as turn_id:
+    with _action_context(body.session_id, body.client_timezone) as turn_id:
         db_pk, state = _require_action_state(body.session_id)
         clear_pending_booking(body.session_id)
         updated = clear_pending_booking_state(body.session_id)
