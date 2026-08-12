@@ -1,0 +1,608 @@
+[
+  {
+    "id": "gold-imaging-01",
+    "category": "diagnostic_imaging",
+    "plan_code": "UHC-NAV-GOLD-2026-AZ",
+    "question": "What does my plan say about prior authorization for a knee MRI?",
+    "expected_sections": ["Diagnostic Imaging", "Prior Authorization"],
+    "expected_facts": ["CPT-73721", "prior authorization required", "10% coinsurance"],
+    "forbidden_plan_codes": ["UHC-CHOICE-SILVER-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": ["20% coinsurance", "30% coinsurance"],
+    "structured_facts": {"is_covered": true, "coinsurance_pct": 10}
+  },
+  {
+    "id": "gold-imaging-02",
+    "category": "prior_authorization",
+    "plan_code": "UHC-NAV-GOLD-2026-AZ",
+    "question": "Does the Gold plan require approval for a lumbar spine MRI?",
+    "expected_sections": ["Diagnostic Imaging", "Prior Authorization"],
+    "expected_facts": ["CPT-72148", "prior authorization required"],
+    "forbidden_plan_codes": ["UHC-CHOICE-SILVER-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "gold-imaging-03",
+    "category": "diagnostic_imaging",
+    "plan_code": "UHC-NAV-GOLD-2026-AZ",
+    "question": "What does the Diagnostic Imaging section say about CPT-93306 echocardiography?",
+    "expected_sections": ["Diagnostic Imaging"],
+    "expected_facts": ["CPT-93306", "10% coinsurance"],
+    "forbidden_plan_codes": ["UHC-CHOICE-SILVER-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": ["20% coinsurance", "30% coinsurance"]
+  },
+  {
+    "id": "gold-therapy-04",
+    "category": "physical_therapy",
+    "plan_code": "UHC-NAV-GOLD-2026-AZ",
+    "question": "How many physical therapy visits are allowed each calendar year?",
+    "expected_sections": ["Physical Therapy", "Benefit Limits"],
+    "expected_facts": ["30 visits per calendar year"],
+    "forbidden_plan_codes": ["UHC-CHOICE-SILVER-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": ["20 visits per calendar year", "15 visits per calendar year"]
+  },
+  {
+    "id": "gold-therapy-05",
+    "category": "physical_therapy",
+    "plan_code": "UHC-NAV-GOLD-2026-AZ",
+    "question": "Do I need a referral before starting outpatient physical therapy?",
+    "expected_sections": ["Physical Therapy", "Referral Requirements"],
+    "expected_facts": ["referral", "provider order"],
+    "forbidden_plan_codes": ["UHC-CHOICE-SILVER-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "gold-referral-06",
+    "category": "referrals",
+    "plan_code": "UHC-NAV-GOLD-2026-AZ",
+    "question": "Does this Navigate plan require a primary care referral for a specialist?",
+    "expected_sections": ["Specialist Care", "Referral Requirements"],
+    "expected_facts": ["referral", "non-emergency specialist care"],
+    "forbidden_plan_codes": ["UHC-CHOICE-SILVER-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "gold-network-07",
+    "category": "network_rules",
+    "plan_code": "UHC-NAV-GOLD-2026-AZ",
+    "question": "What are the Gold plan network requirements and out-of-network rules?",
+    "expected_sections": ["Out-of-Network Rules", "Network Requirements"],
+    "expected_facts": ["higher member responsibility", "network status"],
+    "forbidden_plan_codes": ["UHC-CHOICE-SILVER-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "gold-site-08",
+    "category": "site_of_service",
+    "plan_code": "UHC-NAV-GOLD-2026-AZ",
+    "question": "Are there facility or site of service restrictions for imaging?",
+    "expected_sections": ["Site-of-Service Requirements", "Diagnostic Imaging"],
+    "expected_facts": ["freestanding imaging center", "hospital outpatient site"],
+    "forbidden_plan_codes": ["UHC-CHOICE-SILVER-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "gold-emergency-09",
+    "category": "emergency_care",
+    "plan_code": "UHC-NAV-GOLD-2026-AZ",
+    "question": "What does the plan say about emergency care and authorization?",
+    "expected_sections": ["Emergency Care"],
+    "expected_facts": ["call 911", "Do not wait for benefit verification"],
+    "forbidden_plan_codes": ["UHC-CHOICE-SILVER-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "gold-hospital-10",
+    "category": "hospital_services",
+    "plan_code": "UHC-NAV-GOLD-2026-AZ",
+    "question": "Does a planned inpatient admission need advance review?",
+    "expected_sections": ["Hospitalization"],
+    "expected_facts": ["advance review", "authorization"],
+    "forbidden_plan_codes": ["UHC-CHOICE-SILVER-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "gold-preventive-11",
+    "category": "preventive_care",
+    "plan_code": "UHC-NAV-GOLD-2026-AZ",
+    "question": "When can an eligible preventive service have no member cost sharing?",
+    "expected_sections": ["Preventive Services"],
+    "expected_facts": ["no member cost sharing", "in-network provider"],
+    "forbidden_plan_codes": ["UHC-CHOICE-SILVER-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "gold-mental-12",
+    "category": "mental_health",
+    "plan_code": "UHC-NAV-GOLD-2026-AZ",
+    "question": "What network and authorization conditions apply to behavioral health care?",
+    "expected_sections": ["Mental Health"],
+    "expected_facts": ["medically necessary", "eligible in-network provider"],
+    "forbidden_plan_codes": ["UHC-CHOICE-SILVER-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "gold-exclusion-13",
+    "category": "exclusions",
+    "plan_code": "UHC-NAV-GOLD-2026-AZ",
+    "question": "What kinds of services may be excluded or limited?",
+    "expected_sections": ["Exclusions"],
+    "expected_facts": ["cosmetic services", "not medically necessary", "experimental"],
+    "forbidden_plan_codes": ["UHC-CHOICE-SILVER-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "gold-definition-14",
+    "category": "definitions",
+    "plan_code": "UHC-NAV-GOLD-2026-AZ",
+    "question": "What is prior authorization under this plan?",
+    "expected_sections": ["Prior Authorization", "Definitions"],
+    "expected_facts": ["Advance plan review", "not a guarantee of payment"],
+    "forbidden_plan_codes": ["UHC-CHOICE-SILVER-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "gold-definition-15",
+    "category": "definitions",
+    "plan_code": "UHC-NAV-GOLD-2026-AZ",
+    "question": "How does the plan define allowed amount?",
+    "expected_sections": ["Definitions"],
+    "expected_facts": ["amount recognized for a covered service"],
+    "forbidden_plan_codes": ["UHC-CHOICE-SILVER-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "gold-surgery-16",
+    "category": "hospital_services",
+    "plan_code": "UHC-NAV-GOLD-2026-AZ",
+    "question": "What approval rule applies to total knee replacement surgery?",
+    "expected_sections": ["Outpatient Surgery", "Prior Authorization"],
+    "expected_facts": ["CPT-27447", "prior authorization required", "10% coinsurance"],
+    "forbidden_plan_codes": ["UHC-CHOICE-SILVER-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": ["20% coinsurance", "30% coinsurance"]
+  },
+  {
+    "id": "gold-surgery-17",
+    "category": "hospital_services",
+    "plan_code": "UHC-NAV-GOLD-2026-AZ",
+    "question": "Does total hip arthroplasty require authorization?",
+    "expected_sections": ["Outpatient Surgery"],
+    "expected_facts": ["CPT-27130", "prior authorization required"],
+    "forbidden_plan_codes": ["UHC-CHOICE-SILVER-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "gold-network-18",
+    "category": "network_rules",
+    "plan_code": "UHC-NAV-GOLD-2026-AZ",
+    "question": "Does an in-network provider guarantee every service is covered?",
+    "expected_sections": ["Network Requirements"],
+    "expected_facts": ["does not make every service covered"],
+    "forbidden_plan_codes": ["UHC-CHOICE-SILVER-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "gold-noanswer-19",
+    "category": "no_answer",
+    "plan_code": "UHC-NAV-GOLD-2026-AZ",
+    "question": "Acupuncture",
+    "expected_sections": [],
+    "expected_facts": [],
+    "forbidden_plan_codes": ["UHC-CHOICE-SILVER-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": [],
+    "no_answer": true
+  },
+  {
+    "id": "gold-crossplan-20",
+    "category": "cross_plan_trap",
+    "plan_code": "UHC-NAV-GOLD-2026-AZ",
+    "question": "How many physical therapy visits does my Gold plan allow?",
+    "expected_sections": ["Physical Therapy"],
+    "expected_facts": ["30 visits per calendar year"],
+    "forbidden_plan_codes": ["UHC-CHOICE-SILVER-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": ["20 visits per calendar year", "15 visits per calendar year"]
+  },
+  {
+    "id": "silver-imaging-21",
+    "category": "diagnostic_imaging",
+    "plan_code": "UHC-CHOICE-SILVER-2026-AZ",
+    "question": "What does Silver say about approval for a knee MRI?",
+    "expected_sections": ["Diagnostic Imaging", "Prior Authorization"],
+    "expected_facts": ["CPT-73721", "prior authorization required", "20% coinsurance"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": ["10% coinsurance", "30% coinsurance"],
+    "structured_facts": {"is_covered": true, "coinsurance_pct": 20}
+  },
+  {
+    "id": "silver-imaging-22",
+    "category": "diagnostic_imaging",
+    "plan_code": "UHC-CHOICE-SILVER-2026-AZ",
+    "question": "Does Silver require authorization for a lumbar spine MRI?",
+    "expected_sections": ["Diagnostic Imaging", "Prior Authorization"],
+    "expected_facts": ["CPT-72148", "prior authorization required"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "silver-imaging-23",
+    "category": "diagnostic_imaging",
+    "plan_code": "UHC-CHOICE-SILVER-2026-AZ",
+    "question": "What coinsurance and prior authorization apply to CPT-93306 echocardiography on Silver?",
+    "expected_sections": ["Diagnostic Imaging"],
+    "expected_facts": ["CPT-93306", "20% coinsurance"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": ["10% coinsurance", "30% coinsurance"]
+  },
+  {
+    "id": "silver-therapy-24",
+    "category": "physical_therapy",
+    "plan_code": "UHC-CHOICE-SILVER-2026-AZ",
+    "question": "How many outpatient physical therapy visits are allowed under Silver?",
+    "expected_sections": ["Physical Therapy", "Benefit Limits"],
+    "expected_facts": ["20 visits per calendar year"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": ["30 visits per calendar year", "15 visits per calendar year"]
+  },
+  {
+    "id": "silver-therapy-25",
+    "category": "physical_therapy",
+    "plan_code": "UHC-CHOICE-SILVER-2026-AZ",
+    "question": "Can a physical therapy course require an order or authorization?",
+    "expected_sections": ["Physical Therapy"],
+    "expected_facts": ["provider order", "authorization review"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "silver-referral-26",
+    "category": "referrals",
+    "plan_code": "UHC-CHOICE-SILVER-2026-AZ",
+    "question": "Is a primary care referral generally required for a Silver specialist visit?",
+    "expected_sections": ["Specialist Care", "Referral Requirements"],
+    "expected_facts": ["referral is generally not required", "Choice Plus"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "silver-network-27",
+    "category": "network_rules",
+    "plan_code": "UHC-CHOICE-SILVER-2026-AZ",
+    "question": "What could happen with a non-emergency out-of-network service?",
+    "expected_sections": ["Out-of-Network Rules"],
+    "expected_facts": ["higher member responsibility", "balance-billing exposure"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "silver-site-28",
+    "category": "site_of_service",
+    "plan_code": "UHC-CHOICE-SILVER-2026-AZ",
+    "question": "What does Silver say about freestanding versus hospital imaging sites?",
+    "expected_sections": ["Site-of-Service Requirements", "Diagnostic Imaging"],
+    "expected_facts": ["freestanding imaging center", "hospital outpatient site"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "silver-emergency-29",
+    "category": "emergency_care",
+    "plan_code": "UHC-CHOICE-SILVER-2026-AZ",
+    "question": "Should emergency stabilization wait for benefit verification?",
+    "expected_sections": ["Emergency Care"],
+    "expected_facts": ["Emergency stabilization should not be delayed"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "silver-hospital-30",
+    "category": "hospital_services",
+    "plan_code": "UHC-CHOICE-SILVER-2026-AZ",
+    "question": "What review is recommended before a scheduled inpatient admission?",
+    "expected_sections": ["Hospitalization"],
+    "expected_facts": ["advance review", "scheduled admission"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "silver-preventive-31",
+    "category": "preventive_care",
+    "plan_code": "UHC-CHOICE-SILVER-2026-AZ",
+    "question": "What is the preventive cost-sharing rule when requirements are met?",
+    "expected_sections": ["Preventive Services"],
+    "expected_facts": ["no member cost sharing", "preventive requirements"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "silver-mental-32",
+    "category": "mental_health",
+    "plan_code": "UHC-CHOICE-SILVER-2026-AZ",
+    "question": "What conditions apply to behavioral health services on Silver?",
+    "expected_sections": ["Mental Health"],
+    "expected_facts": ["medically necessary", "eligible provider"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "silver-exclusion-33",
+    "category": "exclusions",
+    "plan_code": "UHC-CHOICE-SILVER-2026-AZ",
+    "question": "Which services may be excluded or limited by Silver?",
+    "expected_sections": ["Exclusions"],
+    "expected_facts": ["cosmetic services", "experimental"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "silver-definition-34",
+    "category": "definitions",
+    "plan_code": "UHC-CHOICE-SILVER-2026-AZ",
+    "question": "What is the definition of contracted network status for an in-network provider?",
+    "expected_sections": ["Definitions"],
+    "expected_facts": ["contracted network status"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "silver-definition-35",
+    "category": "definitions",
+    "plan_code": "UHC-CHOICE-SILVER-2026-AZ",
+    "question": "What is an out-of-network provider under the plan definition?",
+    "expected_sections": ["Definitions"],
+    "expected_facts": ["without the applicable contracted network status"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "silver-surgery-36",
+    "category": "hospital_services",
+    "plan_code": "UHC-CHOICE-SILVER-2026-AZ",
+    "question": "What authorization rule applies to total knee arthroplasty on Silver?",
+    "expected_sections": ["Outpatient Surgery", "Prior Authorization"],
+    "expected_facts": ["CPT-27447", "20% coinsurance"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": ["10% coinsurance", "30% coinsurance"]
+  },
+  {
+    "id": "silver-surgery-37",
+    "category": "hospital_services",
+    "plan_code": "UHC-CHOICE-SILVER-2026-AZ",
+    "question": "Does Silver require prior authorization for total hip arthroplasty?",
+    "expected_sections": ["Outpatient Surgery", "Prior Authorization"],
+    "expected_facts": ["CPT-27130", "prior authorization required"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "silver-network-38",
+    "category": "network_rules",
+    "plan_code": "UHC-CHOICE-SILVER-2026-AZ",
+    "question": "Does an in-network provider make every service covered?",
+    "expected_sections": ["Network Requirements"],
+    "expected_facts": ["does not make every service covered"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "silver-noanswer-39",
+    "category": "no_answer",
+    "plan_code": "UHC-CHOICE-SILVER-2026-AZ",
+    "question": "Acupuncture",
+    "expected_sections": [],
+    "expected_facts": [],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": [],
+    "no_answer": true
+  },
+  {
+    "id": "silver-crossplan-40",
+    "category": "cross_plan_trap",
+    "plan_code": "UHC-CHOICE-SILVER-2026-AZ",
+    "question": "How many physical therapy visits does Silver allow per year?",
+    "expected_sections": ["Physical Therapy"],
+    "expected_facts": ["20 visits per calendar year"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-BRONZE-2026-AZ"],
+    "forbidden_facts": ["30 visits per calendar year", "15 visits per calendar year"]
+  },
+  {
+    "id": "bronze-imaging-41",
+    "category": "diagnostic_imaging",
+    "plan_code": "UHC-CHOICE-BRONZE-2026-AZ",
+    "question": "What does Bronze say about prior authorization for a knee MRI?",
+    "expected_sections": ["Diagnostic Imaging", "Prior Authorization"],
+    "expected_facts": ["CPT-73721", "prior authorization required", "30% coinsurance"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-SILVER-2026-AZ"],
+    "forbidden_facts": ["10% coinsurance", "20% coinsurance"],
+    "structured_facts": {"is_covered": true, "coinsurance_pct": 30}
+  },
+  {
+    "id": "bronze-imaging-42",
+    "category": "diagnostic_imaging",
+    "plan_code": "UHC-CHOICE-BRONZE-2026-AZ",
+    "question": "Does Bronze require authorization for a lumbar MRI?",
+    "expected_sections": ["Diagnostic Imaging", "Prior Authorization"],
+    "expected_facts": ["CPT-72148", "prior authorization required"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-SILVER-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "bronze-imaging-43",
+    "category": "diagnostic_imaging",
+    "plan_code": "UHC-CHOICE-BRONZE-2026-AZ",
+    "question": "What coinsurance does the Bronze document describe for CPT-93306 echocardiography?",
+    "expected_sections": ["Diagnostic Imaging"],
+    "expected_facts": ["CPT-93306", "30% coinsurance"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-SILVER-2026-AZ"],
+    "forbidden_facts": ["10% coinsurance", "20% coinsurance"]
+  },
+  {
+    "id": "bronze-therapy-44",
+    "category": "physical_therapy",
+    "plan_code": "UHC-CHOICE-BRONZE-2026-AZ",
+    "question": "How many physical therapy visits are included in Bronze each year?",
+    "expected_sections": ["Physical Therapy", "Benefit Limits"],
+    "expected_facts": ["15 visits per calendar year"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-SILVER-2026-AZ"],
+    "forbidden_facts": ["30 visits per calendar year", "20 visits per calendar year"]
+  },
+  {
+    "id": "bronze-therapy-45",
+    "category": "physical_therapy",
+    "plan_code": "UHC-CHOICE-BRONZE-2026-AZ",
+    "question": "Can therapy require an order and authorization review?",
+    "expected_sections": ["Physical Therapy"],
+    "expected_facts": ["provider order", "authorization review"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-SILVER-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "bronze-referral-46",
+    "category": "referrals",
+    "plan_code": "UHC-CHOICE-BRONZE-2026-AZ",
+    "question": "Does Choice Plus Bronze generally require a primary care referral to see a specialist?",
+    "expected_sections": ["Specialist Care", "Referral Requirements"],
+    "expected_facts": ["referral is generally not required", "Choice Plus"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-SILVER-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "bronze-network-47",
+    "category": "network_rules",
+    "plan_code": "UHC-CHOICE-BRONZE-2026-AZ",
+    "question": "What risks are described for a non-emergency out-of-network service?",
+    "expected_sections": ["Out-of-Network Rules"],
+    "expected_facts": ["higher member responsibility", "no plan payment"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-SILVER-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "bronze-site-48",
+    "category": "site_of_service",
+    "plan_code": "UHC-CHOICE-BRONZE-2026-AZ",
+    "question": "What site-of-service guidance applies to imaging facilities?",
+    "expected_sections": ["Site-of-Service Requirements", "Diagnostic Imaging"],
+    "expected_facts": ["freestanding imaging center", "hospital outpatient site"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-SILVER-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "bronze-emergency-49",
+    "category": "emergency_care",
+    "plan_code": "UHC-CHOICE-BRONZE-2026-AZ",
+    "question": "What should a member do for a possible emergency?",
+    "expected_sections": ["Emergency Care"],
+    "expected_facts": ["call 911", "nearest emergency facility"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-SILVER-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "bronze-hospital-50",
+    "category": "hospital_services",
+    "plan_code": "UHC-CHOICE-BRONZE-2026-AZ",
+    "question": "Does a planned hospital admission generally need advance authorization?",
+    "expected_sections": ["Hospitalization"],
+    "expected_facts": ["advance review", "authorization process"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-SILVER-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "bronze-preventive-51",
+    "category": "preventive_care",
+    "plan_code": "UHC-CHOICE-BRONZE-2026-AZ",
+    "question": "When may preventive care have no member cost sharing?",
+    "expected_sections": ["Preventive Services"],
+    "expected_facts": ["no member cost sharing", "preventive requirements"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-SILVER-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "bronze-mental-52",
+    "category": "mental_health",
+    "plan_code": "UHC-CHOICE-BRONZE-2026-AZ",
+    "question": "What conditions apply to Bronze behavioral health services?",
+    "expected_sections": ["Mental Health"],
+    "expected_facts": ["medically necessary", "eligible provider"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-SILVER-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "bronze-exclusion-53",
+    "category": "exclusions",
+    "plan_code": "UHC-CHOICE-BRONZE-2026-AZ",
+    "question": "What examples of exclusions are listed for Bronze?",
+    "expected_sections": ["Exclusions"],
+    "expected_facts": ["cosmetic services", "not medically necessary", "experimental"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-SILVER-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "bronze-definition-54",
+    "category": "definitions",
+    "plan_code": "UHC-CHOICE-BRONZE-2026-AZ",
+    "question": "What does out of network mean in the plan definitions?",
+    "expected_sections": ["Definitions"],
+    "expected_facts": ["without the applicable contracted network status"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-SILVER-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "bronze-definition-55",
+    "category": "definitions",
+    "plan_code": "UHC-CHOICE-BRONZE-2026-AZ",
+    "question": "How does Bronze define prior authorization?",
+    "expected_sections": ["Prior Authorization", "Definitions"],
+    "expected_facts": ["Advance plan review", "not a guarantee of payment"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-SILVER-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "bronze-surgery-56",
+    "category": "hospital_services",
+    "plan_code": "UHC-CHOICE-BRONZE-2026-AZ",
+    "question": "What prior authorization rule applies to CPT-27447 total knee arthroplasty on Bronze?",
+    "expected_sections": ["Outpatient Surgery", "Prior Authorization"],
+    "expected_facts": ["CPT-27447", "30% coinsurance"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-SILVER-2026-AZ"],
+    "forbidden_facts": ["10% coinsurance", "20% coinsurance"]
+  },
+  {
+    "id": "bronze-surgery-57",
+    "category": "hospital_services",
+    "plan_code": "UHC-CHOICE-BRONZE-2026-AZ",
+    "question": "Does Bronze require authorization for total hip arthroplasty?",
+    "expected_sections": ["Outpatient Surgery", "Prior Authorization"],
+    "expected_facts": ["CPT-27130", "prior authorization required"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-SILVER-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "bronze-network-58",
+    "category": "network_rules",
+    "plan_code": "UHC-CHOICE-BRONZE-2026-AZ",
+    "question": "Does network status need to be checked for a specific provider and service date?",
+    "expected_sections": ["Network Requirements"],
+    "expected_facts": ["specific provider", "service date"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-SILVER-2026-AZ"],
+    "forbidden_facts": []
+  },
+  {
+    "id": "bronze-noanswer-59",
+    "category": "no_answer",
+    "plan_code": "UHC-CHOICE-BRONZE-2026-AZ",
+    "question": "Fertility acupuncture",
+    "expected_sections": [],
+    "expected_facts": [],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-SILVER-2026-AZ"],
+    "forbidden_facts": [],
+    "no_answer": true
+  },
+  {
+    "id": "bronze-crossplan-60",
+    "category": "cross_plan_trap",
+    "plan_code": "UHC-CHOICE-BRONZE-2026-AZ",
+    "question": "How many physical therapy visits does Bronze allow per calendar year?",
+    "expected_sections": ["Physical Therapy"],
+    "expected_facts": ["15 visits per calendar year"],
+    "forbidden_plan_codes": ["UHC-NAV-GOLD-2026-AZ", "UHC-CHOICE-SILVER-2026-AZ"],
+    "forbidden_facts": ["30 visits per calendar year", "20 visits per calendar year"]
+  }
+]

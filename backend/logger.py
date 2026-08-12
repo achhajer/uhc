@@ -95,12 +95,20 @@ def get_session_log_path(session_id: str) -> str:
 # ---------------------------------------------------------------------------
 # Structured Analytics Logger (JSON Lines)
 # ---------------------------------------------------------------------------
-def log_analytics_event(event_type: str, data: dict[str, Any]) -> None:
+def log_analytics_event(
+    event_type: str,
+    data: dict[str, Any],
+    turn_id_override: str | None = None,
+) -> None:
     """
     Append a single structured JSON record to analytics.jsonl.
     Automatically includes turn_id from context if available.
     """
-    turn_id = current_turn_id.get()
+    turn_id = (
+        turn_id_override
+        if turn_id_override is not None
+        else current_turn_id.get()
+    )
     record = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "event_type": event_type,
@@ -112,6 +120,27 @@ def log_analytics_event(event_type: str, data: dict[str, Any]) -> None:
             f.write(json.dumps(record, default=str) + "\n")
     except Exception as exc:
         log.error("Failed to write analytics log event: %s", exc)
+
+
+def log_latency_event(
+    event_type: str,
+    *,
+    session_id: str | None = None,
+    turn_id: str | None = None,
+    duration_ms: float | None = None,
+    status: str | None = None,
+    **data: Any,
+) -> None:
+    """Write one privacy-safe latency span with a stable turn correlation."""
+    payload: dict[str, Any] = {}
+    if session_id is not None:
+        payload["session_id"] = session_id
+    if duration_ms is not None:
+        payload["duration_ms"] = round(float(duration_ms), 2)
+    if status is not None:
+        payload["status"] = status
+    payload.update(data)
+    log_analytics_event(event_type, payload, turn_id_override=turn_id)
 
 
 def log_tool_execution(
@@ -175,12 +204,17 @@ def time_tool(func: Callable) -> Callable:
     @wraps(func)
     def wrapper(*args, **kwargs):
         session_id = kwargs.get("session_id") or active_session_id.get()
-        
+
         arg_names = func.__code__.co_varnames[:func.__code__.co_argcount]
         call_args = dict(zip(arg_names, args))
         call_args.update(kwargs)
 
         t0 = time.perf_counter()
+        log_latency_event(
+            "tool_start",
+            session_id=session_id,
+            tool_name=func.__name__,
+        )
         success = False
         result = None
         error_msg = None
@@ -194,6 +228,13 @@ def time_tool(func: Callable) -> Callable:
             raise
         finally:
             duration_ms = (time.perf_counter() - t0) * 1000.0
+            log_latency_event(
+                "tool_end",
+                session_id=session_id,
+                duration_ms=duration_ms,
+                status="success" if success else "error",
+                tool_name=func.__name__,
+            )
             log_tool_execution(
                 tool_name=func.__name__,
                 duration_ms=duration_ms,

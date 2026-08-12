@@ -131,7 +131,13 @@ def authenticate_member(
           "authenticated": bool,
           "member_id": str | None,
           "name": str | None,
+          "plan_id": int | None,
+          "plan_code": str | None,
           "plan_name": str | None,
+          "plan_year": int | None,
+          "effective_date": str | None,
+          "termination_date": str | None,
+          "is_active": bool | None,
           "preferred_city": str | None,
           "attempts_remaining": int,
           "locked": bool
@@ -209,17 +215,47 @@ def authenticate_member(
         }
 
     # Query members table for matching SSN + birth year
-    mem_res = (
+    member_query = (
         _supabase.table("members")
-        .select("*, plans(plan_name)")
+        .select(
+            "*, plans(plan_name, plan_code, plan_year, effective_date, "
+            "termination_date, is_active)"
+        )
         .eq("last4_ssn", clean_ssn)
         .eq("birth_year", clean_birth_year)
-        .execute()
     )
+    try:
+        mem_res = member_query.execute()
+    except Exception as exc:
+        # Keep older prototype deployments usable while migration 005 is
+        # being applied. Once the migration is present, the enriched query is
+        # the only path that supplies authoritative plan identity metadata.
+        error_text = str(exc).lower()
+        missing_identity_field = any(
+            marker in error_text
+            for marker in (
+                "plan_code",
+                "plan_year",
+                "effective_date",
+                "termination_date",
+                "is_active",
+                "schema cache",
+            )
+        )
+        if not missing_identity_field:
+            raise
+        mem_res = (
+            _supabase.table("members")
+            .select("*, plans(plan_name)")
+            .eq("last4_ssn", clean_ssn)
+            .eq("birth_year", clean_birth_year)
+            .execute()
+        )
 
     if mem_res.data:
         m = mem_res.data[0]
-        plan_name = m["plans"]["plan_name"] if m.get("plans") else None
+        plan = m.get("plans") or {}
+        plan_name = plan.get("plan_name")
         m_id_str = str(m["member_id"])
 
         _supabase.table("conversation_sessions").update({
@@ -233,6 +269,11 @@ def authenticate_member(
             "name": m["name"],
             "plan_id": m["plan_id"],
             "plan_name": plan_name,
+            "plan_code": plan.get("plan_code"),
+            "plan_year": plan.get("plan_year"),
+            "effective_date": plan.get("effective_date"),
+            "termination_date": plan.get("termination_date"),
+            "is_active": plan.get("is_active"),
             "preferred_city": m["preferred_city"],
             "attempts_remaining": 3 - current_attempts,
             "locked": False,
@@ -279,7 +320,8 @@ def get_member_profile(member_id: int) -> dict:
     Returns:
         {
           member_id, name, email, preferred_city,
-          plan_id, plan_name,
+          plan_id, plan_code, plan_name, plan_year,
+          effective_date, termination_date, is_active,
           deductible_total, deductible_met, deductible_remaining,
           oop_max, oop_met, oop_remaining,
           default_coinsurance_pct, specialist_copay, pcp_copay
@@ -307,7 +349,12 @@ def get_member_profile(member_id: int) -> dict:
         "name":                   m["name"],
         "preferred_city":         m["preferred_city"],
         "plan_id":                plan["plan_id"],
+        "plan_code":              plan.get("plan_code"),
         "plan_name":              plan["plan_name"],
+        "plan_year":              plan.get("plan_year"),
+        "effective_date":         plan.get("effective_date"),
+        "termination_date":       plan.get("termination_date"),
+        "is_active":               plan.get("is_active"),
         "deductible_total":       deductible_total,
         "deductible_met":         deductible_met,
         "deductible_remaining":   max(0.0, deductible_total - deductible_met),

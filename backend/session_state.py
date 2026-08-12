@@ -39,6 +39,8 @@ class AgentSessionState(BaseModel):
     symptom: str | None = None
     specialty: str | None = None
     procedure_code: str | None = None
+    pending_procedure_clarification: bool = False
+    pending_procedure_intent: str | None = None
     city: str | None = None
 
     selected_provider_id: int | None = None
@@ -201,6 +203,15 @@ def apply_turn_result(
         if tool_name == "resolve_procedure_alias" and isinstance(result, dict):
             if result.get("matched") and result.get("procedure_code"):
                 updated.procedure_code = result.get("procedure_code")
+                updated.pending_procedure_clarification = False
+                updated.pending_procedure_intent = None
+            else:
+                updated.pending_procedure_clarification = True
+                updated.pending_procedure_intent = (
+                    intent
+                    if intent in {"coverage_check", "cost_estimate"}
+                    else "coverage_check"
+                )
             updated.current_step = "coverage"
 
         if tool_name == "find_innetwork_providers":
@@ -241,6 +252,8 @@ def apply_turn_result(
         if tool_name in {"check_coverage", "estimate_cost"}:
             updated.coverage_checked = True
             updated.procedure_code = args.get("procedure_code") or updated.procedure_code
+            updated.pending_procedure_clarification = False
+            updated.pending_procedure_intent = None
             updated.current_step = "coverage"
 
         if tool_name == "book_appointment" and isinstance(result, dict):

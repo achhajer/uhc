@@ -7,6 +7,7 @@ from pathlib import Path
 from contextlib import contextmanager
 
 from fastapi import BackgroundTasks
+from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -121,12 +122,114 @@ def test_matched_procedure_is_passed_to_agent_context():
     assert response.structured_data["type"] == "check_coverage"
 
 
+def test_mri_body_part_clarification_stays_on_coverage_workflow():
+    """A clarification answer must not fall through to provider search."""
+    session_id = "phase3-mri-clarification-flow"
+    save_session_state(AgentSessionState(
+        session_id=session_id,
+        authenticated=True,
+        member_id=17,
+        auth_stage="complete",
+    ))
+    captured_procedure_codes = []
+
+    def fake_agent(*_args, **kwargs):
+        captured_procedure_codes.append(kwargs.get("procedure_code"))
+        return (
+            "Your lumbar spine MRI is covered under this plan.",
+            [{
+                "tool": "check_coverage",
+                "args": {"procedure_code": "CPT-72148"},
+                "result": {
+                    "procedure_code": "CPT-72148",
+                    "description": "MRI lumbar spine without contrast",
+                    "is_covered": True,
+                    "requires_preauth": True,
+                },
+            }],
+            {"llm_ms": 1.0, "tool_ms": 0.0},
+        )
+
+    with (
+        patched(main, "_get_or_create_db_session", lambda _sid: 1),
+        patched(main, "_resolve_procedure_alias", resolve_procedure_alias),
+        patched(main, "_run_agent_turn", fake_agent),
+        patched(main, "_persist_session_state", lambda *_args: None),
+        patched(main, "synthesize_speech", lambda _text: None),
+    ):
+        clarification = main.agent_message(
+            main.MessageRequest(session_id=session_id, text="Is an MRI covered?"),
+            BackgroundTasks(),
+        )
+        response = main.agent_message(
+            main.MessageRequest(session_id=session_id, text="My spine and back."),
+            BackgroundTasks(),
+        )
+
+    assert clarification.session_state["pending_procedure_clarification"] is True
+    assert clarification.ui_actions == []
+    assert captured_procedure_codes == ["CPT-72148"]
+    assert response.intent == "coverage_check"
+    assert response.structured_data["type"] == "check_coverage"
+    assert response.session_state["pending_procedure_clarification"] is False
+    assert response.session_state["provider_options"] == []
+    assert "provider" not in response.reply_text.lower()
+
+
+def test_stream_mri_body_part_clarification_stays_on_coverage_workflow():
+    """The SSE path must preserve the same clarification boundary."""
+    session_id = "phase3-mri-stream-clarification"
+    save_session_state(AgentSessionState(
+        session_id=session_id,
+        authenticated=True,
+        member_id=17,
+        auth_stage="complete",
+    ))
+    captured_procedure_codes = []
+
+    def fake_agent(*_args, **kwargs):
+        captured_procedure_codes.append(kwargs.get("procedure_code"))
+        return (
+            "Your lumbar spine MRI is covered under this plan.",
+            [{
+                "tool": "check_coverage",
+                "args": {"procedure_code": "CPT-72148"},
+                "result": {"procedure_code": "CPT-72148", "is_covered": True},
+            }],
+            {"llm_ms": 1.0, "ttft_ms": 1.0, "tool_ms": 0.0},
+        )
+
+    with (
+        patched(main, "_get_or_create_db_session", lambda _sid: 1),
+        patched(main, "_resolve_procedure_alias", resolve_procedure_alias),
+        patched(main, "_run_agent_turn", fake_agent),
+        patched(main, "_persist_session_state", lambda *_args: None),
+    ):
+        clarification = TestClient(main.app).post(
+            "/agent/stream",
+            json={"session_id": session_id, "text": "Is an MRI covered?"},
+        )
+        response = TestClient(main.app).post(
+            "/agent/stream",
+            json={"session_id": session_id, "text": "My spine and back."},
+        )
+
+    assert clarification.status_code == 200
+    assert '"type": "procedure_clarification"' in clarification.text
+    assert response.status_code == 200
+    assert '"intent": "coverage_check"' in response.text
+    assert '"type": "check_coverage"' in response.text
+    assert captured_procedure_codes == ["CPT-72148"]
+
+
 def run_all() -> int:
     tests = [
         test_representative_aliases_resolve_without_a_model,
         test_generic_mri_requires_body_part_clarification,
         test_message_clarifies_ambiguous_procedure_without_running_agent,
         test_matched_procedure_is_passed_to_agent_context,
+        test_mri_body_part_clarification_stays_on_coverage_workflow,
+        test_stream_mri_body_part_clarification_stays_on_coverage_workflow,
     ]
     failures = []
     for test in tests:

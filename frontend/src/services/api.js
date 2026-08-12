@@ -38,12 +38,54 @@ async function request(path, options = {}) {
   return payload;
 }
 
-export function sendMessage(sessionId, text, signal, clientStartedAtMs = Date.now()) {
+export function sendMessage(
+  sessionId,
+  text,
+  signal,
+  clientStartedAtMs = Date.now(),
+  clientEosAtMs = null,
+  clientInputMode = 'typed',
+) {
   return request('/agent/message', {
     method: 'POST',
-    body: JSON.stringify({ session_id: sessionId, text, client_started_at_ms: clientStartedAtMs }),
+    body: JSON.stringify({
+      session_id: sessionId,
+      text,
+      client_started_at_ms: clientStartedAtMs,
+      client_eos_at_ms: clientEosAtMs,
+      client_input_mode: clientInputMode,
+    }),
     signal,
   });
+}
+
+export function reportClientLatency(
+  sessionId,
+  turnId,
+  metric,
+  durationMs,
+  inputMode = 'typed',
+) {
+  if (!turnId || !Number.isFinite(durationMs) || durationMs < 0) return;
+  const payload = JSON.stringify({
+    session_id: sessionId,
+    turn_id: turnId,
+    metric,
+    duration_ms: Math.round(durationMs * 100) / 100,
+    input_mode: inputMode,
+  });
+  const endpoint = `${BACKEND_URL}/agent/analytics/latency`;
+  const blob = new Blob([payload], { type: 'application/json' });
+
+  if (typeof navigator !== 'undefined' && navigator.sendBeacon?.(endpoint, blob)) {
+    return;
+  }
+  void fetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: payload,
+    keepalive: true,
+  }).catch(() => {});
 }
 
 export function selectProvider(sessionId, providerId) {

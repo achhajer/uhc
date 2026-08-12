@@ -13,7 +13,8 @@ import ProviderList from './components/ProviderList';
 import SlotPicker from './components/SlotPicker';
 import BookingConfirmationPrompt from './components/BookingConfirmationPrompt';
 import BookingConfirmationCard from './components/BookingConfirmationCard';
-import { selectProvider, selectSlot, sendMessage } from './services/api';
+import PlanSources from './components/PlanSources';
+import { reportClientLatency, selectProvider, selectSlot, sendMessage } from './services/api';
 import { useSpeechRecognition } from './hooks/useSpeechRecognition';
 import { useSpeechSynthesis } from './hooks/useSpeechSynthesis';
 import { displayTranscriptText, isVerificationExchange } from './utils/formatters';
@@ -49,6 +50,8 @@ export default function App() {
   const [textValue, setTextValue] = useState('');
   const [member, setMember] = useState(null);
   const [structuredData, setStructuredData] = useState(null);
+  const [ragUsed, setRagUsed] = useState(false);
+  const [sources, setSources] = useState([]);
   const [pendingBooking, setPendingBooking] = useState(null);
   const [isProcessing, setIsProcessing] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
@@ -56,7 +59,29 @@ export default function App() {
 
   const { isSpeaking, speak, cancel } = useSpeechSynthesis();
 
-  const applyResponse = useCallback((data) => {
+  const applyResponse = useCallback((data, clientContext = null) => {
+    setRagUsed(Boolean(data?.rag_used));
+    setSources(Array.isArray(data?.sources) ? data.sources : []);
+    const responseAtMs = Date.now();
+    if (clientContext?.requestStartedAtMs && data?.turn_id) {
+      const requestToFirstTextMs = responseAtMs - clientContext.requestStartedAtMs;
+      reportClientLatency(
+        sessionId,
+        data.turn_id,
+        'request_to_first_text_ms',
+        requestToFirstTextMs,
+        clientContext.inputMode,
+      );
+      if (clientContext.eosAtMs) {
+        reportClientLatency(
+          sessionId,
+          data.turn_id,
+          'eos_to_first_text_ms',
+          responseAtMs - clientContext.eosAtMs,
+          clientContext.inputMode,
+        );
+      }
+    }
     if (data?.structured_data !== undefined) {
       setStructuredData(data.structured_data);
       if (data.structured_data?.type === 'member_card') setMember(data.structured_data);
@@ -69,13 +94,37 @@ export default function App() {
         text: displayTranscriptText(data.reply_text),
         isVerification: isVerificationExchange(data.reply_text),
       }]);
-      speak(data.reply_text, data.audio_content);
+      speak(data.reply_text, data.audio_content, {
+        onStart: () => {
+          if (!clientContext?.requestStartedAtMs || !data?.turn_id) return;
+          const audioStartedAtMs = Date.now();
+          reportClientLatency(
+            sessionId,
+            data.turn_id,
+            'request_to_first_audio_ms',
+            audioStartedAtMs - clientContext.requestStartedAtMs,
+            clientContext.inputMode,
+          );
+          if (clientContext.eosAtMs) {
+            reportClientLatency(
+              sessionId,
+              data.turn_id,
+              'eos_to_first_audio_ms',
+              audioStartedAtMs - clientContext.eosAtMs,
+              clientContext.inputMode,
+            );
+          }
+        },
+      });
     }
-  }, [speak]);
+  }, [sessionId, speak]);
 
-  const sendUtterance = useCallback(async (rawText) => {
+  const sendUtterance = useCallback(async (rawText, inputContext = {}) => {
     const text = rawText.trim();
     if (!text || isProcessing) return;
+    const requestStartedAtMs = Date.now();
+    const inputMode = inputContext.inputMode || 'typed';
+    const eosAtMs = inputContext.eosAtMs || null;
     setIsProcessing(true);
     setError('');
     setTranscript((previous) => [...previous, {
@@ -86,8 +135,15 @@ export default function App() {
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), 90_000);
     try {
-      const data = await sendMessage(sessionId, text, controller.signal, Date.now());
-      applyResponse(data);
+      const data = await sendMessage(
+        sessionId,
+        text,
+        controller.signal,
+        requestStartedAtMs,
+        eosAtMs,
+        inputMode,
+      );
+      applyResponse(data, { requestStartedAtMs, eosAtMs, inputMode });
     } catch (requestError) {
       setError(requestError.message || 'The request could not be completed. Please try again.');
     } finally {
@@ -173,14 +229,15 @@ export default function App() {
             />
             <section className="benefits-column" aria-label="Benefits details">
               <div className="benefits-content">
-                {activeCard || (
+                {activeCard || (!ragUsed && (
                   <section className="context-empty">
                     <span className="eyebrow">Secure voice session</span>
                     <h2>Benefits details appear here</h2>
                     <p>Coverage, cost, and scheduling results will appear here.</p>
                     <span className="privacy-note">Verification details are masked.</span>
                   </section>
-                )}
+                ))}
+                <PlanSources ragUsed={ragUsed} sources={sources} />
               </div>
               <p className="prototype-disclaimer">Prototype demo — benefit and scheduling data is simulated.</p>
             </section>

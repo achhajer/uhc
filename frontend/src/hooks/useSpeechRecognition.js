@@ -57,7 +57,12 @@ export function useSpeechRecognition({ onFinalTranscript, onBargeIn }) {
       setIsListening(false);
       const text = transcriptRef.current.trim();
       setLiveTranscript('');
-      if (text) callbackRef.current?.(text);
+      if (text) {
+        callbackRef.current?.(text, {
+          eosAtMs: Date.now(),
+          inputMode: 'voice',
+        });
+      }
       else if (!manualStopRef.current) setError(errorMessages['no-speech']);
     };
     recognitionRef.current = recognition;

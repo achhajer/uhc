@@ -97,6 +97,12 @@ def route_intent(text: str, state: AgentSessionState) -> IntentDecision:
     if not state.authenticated:
         return _decision("auth", 1.0, "member is not authenticated")
 
+    if state.pending_procedure_clarification:
+        pending_intent = state.pending_procedure_intent
+        if pending_intent not in {"coverage_check", "cost_estimate"}:
+            pending_intent = "coverage_check"
+        return _decision(pending_intent, 1.0, "pending procedure clarification")
+
     if _has_any(
         normalized,
         ("out of pocket", "how much", "cost", "price", "copay", "coinsurance", "deductible", "$", "%"),

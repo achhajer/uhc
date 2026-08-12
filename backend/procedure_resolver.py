@@ -126,6 +126,28 @@ def normalize_procedure_text(text: str) -> str:
     return re.sub(r"\s+", " ", normalized).strip()
 
 
+def clarification_query_for_procedure(user_text: str) -> str:
+    """Turn a body-part clarification answer into a known MRI alias.
+
+    This helper is intentionally only used after the application has already
+    asked which body part an MRI is for.  A body-part phrase by itself is not
+    treated as a procedure request elsewhere in the resolver.
+    """
+    normalized = normalize_procedure_text(user_text)
+    mentions_knee = re.search(r"\b(?:knee|knees)\b", normalized) is not None
+    mentions_spine = re.search(
+        r"\b(?:back|lower back|spine|spinal|lumbar)\b", normalized
+    ) is not None
+
+    # Do not silently choose when the clarification names multiple body-part
+    # families.  The caller will ask a focused follow-up instead.
+    if mentions_knee and not mentions_spine:
+        return "knee MRI"
+    if mentions_spine and not mentions_knee:
+        return "back MRI"
+    return user_text
+
+
 def _phrase_in_text(phrase: str, normalized_text: str) -> bool:
     phrase_norm = normalize_procedure_text(phrase)
     if not phrase_norm:

@@ -54,7 +54,13 @@ from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
 from supabase import create_client, Client
 
 # Reuse the compiled graph and config helper from Phase 3/4.5b
-from agent import graph, get_graph, get_config, _remember_provider_options
+from agent import (
+    graph,
+    get_graph,
+    get_config,
+    _remember_provider_options,
+    generate_evidence_response,
+)
 from tts import synthesize_speech
 
 # ---------------------------------------------------------------------------
@@ -68,6 +74,7 @@ from logger import (
     current_turn_tools,
     current_turn_id,
     new_turn_id,
+    log_latency_event,
     write_session_turn_log,
 )
 from booking_guard import (
@@ -91,12 +98,19 @@ from privacy import (
 from safety import EMERGENCY_REPLY, detect_emergency
 from tools import (
     book_appointment as _book_appointment,
+    check_coverage as _check_coverage,
+    estimate_cost as _estimate_cost,
+    get_member_profile as _get_member_profile,
     get_available_slot as _get_available_slot,
     get_available_slots as _get_available_slots,
     get_provider as _get_provider,
     resolve_procedure_alias as _resolve_procedure_alias,
+    _session_pk_map as _tools_session_pk_map,
 )
-from procedure_resolver import describe_procedure_code
+from procedure_resolver import (
+    clarification_query_for_procedure,
+    describe_procedure_code,
+)
 from errors import error_from_http_detail, error_payload
 from intent_router import IntentDecision, current_step_for_intent, route_intent
 from provider_selection import mentions_provider_choice, resolve_provider_choice
@@ -110,6 +124,16 @@ from session_state import (
     state_to_dict,
     clear_pending_booking as clear_pending_booking_state,
 )
+from rag.retriever import (
+    PlanIsolationError,
+    RagAuthError,
+    RagDisabledError,
+    RagError,
+    retrieve_plan_context,
+)
+from rag.evidence import build_evidence
+from rag.models import RagResult
+from rag.router import classify_rag_need
 
 # ---------------------------------------------------------------------------
 # Supabase client (for conversation_sessions persistence)
@@ -230,6 +254,8 @@ class MessageRequest(BaseModel):
     text: str         # user spoken or typed message
     confirmed: bool = False  # deterministic UI/API confirmation flag
     client_started_at_ms: int | None = None
+    client_eos_at_ms: int | None = None
+    client_input_mode: str = "typed"
 
 
 class ProviderActionRequest(BaseModel):
@@ -246,6 +272,19 @@ class BookingActionRequest(BaseModel):
     session_id: str
 
 
+class RagDebugRequest(BaseModel):
+    session_id: str
+    query: str
+
+
+class ClientLatencyRequest(BaseModel):
+    session_id: str
+    turn_id: str
+    metric: str
+    duration_ms: float = Field(ge=0)
+    input_mode: str = "typed"
+
+
 class MessageResponse(BaseModel):
     reply_text: str
     structured_data: dict | None = None   # member_card or tool result + type tag
@@ -255,6 +294,9 @@ class MessageResponse(BaseModel):
     session_state: dict[str, Any] | None = None
     ui_actions: list[dict[str, str]] = Field(default_factory=list)
     safety_flags: list[str] = Field(default_factory=list)
+    rag_used: bool = False
+    sources: list[dict[str, Any]] = Field(default_factory=list)
+    timing: dict[str, float] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -267,6 +309,7 @@ def _get_or_create_db_session(session_id: str) -> int:
     Creates a new unauthenticated conversation_sessions row if missing.
     """
     if session_id in _db_session_pk:
+        _tools_session_pk_map[session_id] = _db_session_pk[session_id]
         return _db_session_pk[session_id]
 
     res = (
@@ -281,8 +324,24 @@ def _get_or_create_db_session(session_id: str) -> int:
     )
     pk = res.data[0]["session_id"]
     _db_session_pk[session_id] = pk
+    # The fallback search_plan_knowledge tool uses the same server-side
+    # mapping, never a plan_id supplied by the model or browser.
+    _tools_session_pk_map[session_id] = pk
     log.info("Created unauthenticated conversation_session pk=%d for session_id=%s", pk, session_id)
     return pk
+
+
+def _rag_debug_enabled() -> bool:
+    """Expose retrieval diagnostics only when explicitly enabled in dev/test."""
+    enabled = os.environ.get("RAG_DEBUG_ENDPOINT", "false").strip().lower()
+    environment = os.environ.get("APP_ENV", "").strip().lower()
+    return enabled in {"1", "true", "yes", "on"} and environment in {
+        "development",
+        "dev",
+        "local",
+        "test",
+        "testing",
+    }
 
 
 def _read_persisted_state(db_pk: int) -> dict[str, Any] | None:
@@ -346,6 +405,8 @@ def _public_session_state(state: AgentSessionState) -> dict[str, Any]:
         "pending_booking": state.pending_booking,
         "pending_booking_confirmed": state.pending_booking_confirmed,
         "procedure_code": state.procedure_code,
+        "pending_procedure_clarification": state.pending_procedure_clarification,
+        "pending_procedure_intent": state.pending_procedure_intent,
         "specialty": state.specialty,
         "city": state.city,
         "selected_provider_id": state.selected_provider_id,
@@ -365,6 +426,8 @@ def _ui_actions_for(state: AgentSessionState) -> list[dict[str, str]]:
         # Final booking confirmation is voice/text-only: the member must say
         # an allow-listed affirmative such as "yes". No clickable confirm
         # affordance is exposed.
+        return []
+    if state.pending_procedure_clarification:
         return []
     if state.current_step == "coverage":
         return [
@@ -412,7 +475,12 @@ def _resolve_requested_procedure(
     state: AgentSessionState,
 ) -> dict[str, Any]:
     """Resolve a new procedure, or reuse the last one for a follow-up cost turn."""
-    resolution = _resolve_procedure_alias(user_text)
+    lookup_text = (
+        clarification_query_for_procedure(user_text)
+        if state.pending_procedure_clarification
+        else user_text
+    )
+    resolution = _resolve_procedure_alias(lookup_text)
     if resolution.get("matched") or resolution.get("ambiguous"):
         return resolution
 
@@ -427,7 +495,11 @@ def _resolve_requested_procedure(
             "replacement", "office visit", "consultation", "cpt-", "cpt ",
         )
     )
-    if state.procedure_code and not has_procedure_language:
+    if (
+        state.procedure_code
+        and not state.pending_procedure_clarification
+        and not has_procedure_language
+    ):
         previous = describe_procedure_code(state.procedure_code)
         if previous:
             return {
@@ -569,6 +641,370 @@ def _pick_structured_data(tool_results: list[dict]) -> dict | None:
     return None
 
 
+_PROFILE_EVIDENCE_FIELDS = (
+    "plan_id",
+    "plan_code",
+    "plan_name",
+    "plan_year",
+    "effective_date",
+    "termination_date",
+    "is_active",
+    "deductible_total",
+    "deductible_met",
+    "deductible_remaining",
+    "oop_max",
+    "oop_met",
+    "oop_remaining",
+    "default_coinsurance_pct",
+    "specialist_copay",
+    "pcp_copay",
+)
+
+
+def _profile_evidence(profile: dict[str, Any]) -> dict[str, Any]:
+    """Keep direct-generation facts free of member PII and auth fields."""
+    return {
+        field: profile.get(field)
+        for field in _PROFILE_EVIDENCE_FIELDS
+        if field in profile
+    }
+
+
+def _rag_tool_summary(
+    result: RagResult | None,
+    *,
+    question: str,
+    status: str,
+    message: str | None = None,
+) -> dict[str, Any]:
+    summary: dict[str, Any] = {
+        "status": status,
+        "question": question,
+    }
+    if message:
+        summary["message"] = message
+    if result is not None:
+        summary.update(
+            {
+                "resolved_plan": result.resolved_plan,
+                "chunk_ids": [chunk.chunk_id for chunk in result.chunks],
+                "document_ids": sorted({chunk.document_id for chunk in result.chunks}),
+                "sections": result.sections,
+                "confidence": result.confidence,
+                "timings_ms": result.timings_ms,
+            }
+        )
+    return summary
+
+
+def _rag_sources(result: RagResult | None) -> list[dict[str, Any]]:
+    """Project retrieved chunk provenance into compact, UI-safe metadata."""
+    if result is None or not result.chunks:
+        return []
+
+    plan = result.resolved_plan or {}
+    title = str(plan.get("plan_name") or plan.get("plan_code") or "Active plan document")
+    plan_year = plan.get("plan_year")
+    if plan_year is not None and str(plan_year) not in title:
+        title = f"{title} {plan_year}"
+
+    grouped: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for chunk in result.chunks:
+        section = chunk.section_title or "Plan document"
+        if chunk.subsection_title:
+            section = f"{section} / {chunk.subsection_title}"
+        key = (
+            chunk.document_id,
+            section,
+            chunk.page_start,
+            chunk.page_end,
+        )
+        source = grouped.get(key)
+        if source is None:
+            source = {
+                "title": title,
+                "section": section,
+                "page_start": chunk.page_start,
+                "page_end": chunk.page_end,
+                "document_id": chunk.document_id,
+                "chunk_ids": [],
+            }
+            grouped[key] = source
+        if chunk.chunk_id not in source["chunk_ids"]:
+            source["chunk_ids"].append(chunk.chunk_id)
+    return list(grouped.values())
+
+
+def _run_direct_rag_turn(
+    text: str,
+    session_id: str,
+    rag_route: Any,
+    procedure_code: str | None = None,
+) -> tuple[str, list[dict], dict, RagResult | None]:
+    """Retrieve evidence and make one final generation call for RAG routes."""
+    rag_started = time.perf_counter()
+    query = rag_route.query_hint or text
+    tool_results: list[dict] = []
+    structured_facts: dict[str, Any] = {}
+    resolved_plan: dict[str, Any] = {}
+    warnings: list[str] = []
+
+    # Mixed routes use existing structured tools directly before generation.
+    # RAG-only routes avoid this extra database work and rely on the resolved
+    # plan identity returned by the authenticated retriever.
+    if rag_route.mode == "mixed":
+        member_id = _session_member_id.get(session_id)
+        if member_id is None:
+            warnings.append("Current structured member facts were unavailable.")
+        else:
+            try:
+                profile = _get_member_profile(member_id)
+                structured_facts = _profile_evidence(profile)
+                resolved_plan = {
+                    key: structured_facts[key]
+                    for key in (
+                        "plan_id",
+                        "plan_code",
+                        "plan_name",
+                        "plan_year",
+                        "effective_date",
+                        "termination_date",
+                        "is_active",
+                    )
+                    if key in structured_facts
+                }
+                tool_results.append(
+                    {
+                        "tool": "get_member_profile",
+                        "args": {"member_id": member_id},
+                        "result": profile,
+                    }
+                )
+
+                if procedure_code:
+                    try:
+                        coverage = _check_coverage(
+                            int(profile["plan_id"]),
+                            procedure_code,
+                        )
+                        structured_facts["coverage"] = coverage
+                        tool_results.append(
+                            {
+                                "tool": "check_coverage",
+                                "args": {
+                                    "plan_id": int(profile["plan_id"]),
+                                    "procedure_code": procedure_code,
+                                },
+                                "result": coverage,
+                            }
+                        )
+                        if (
+                            "cost" in rag_route.structured_signals
+                            or "cost_estimate" in rag_route.structured_signals
+                        ) and coverage.get("is_covered"):
+                            procedure = describe_procedure_code(procedure_code) or {}
+                            typical_cost = procedure.get("typical_cost")
+                            if typical_cost is not None:
+                                cost = _estimate_cost(
+                                    int(member_id),
+                                    procedure_code,
+                                    float(typical_cost),
+                                )
+                                structured_facts["cost_estimate"] = cost
+                                tool_results.append(
+                                    {
+                                        "tool": "estimate_cost",
+                                        "args": {
+                                            "member_id": int(member_id),
+                                            "procedure_code": procedure_code,
+                                            "estimated_total_cost": float(typical_cost),
+                                        },
+                                        "result": cost,
+                                    }
+                                )
+                    except Exception:
+                        warnings.append("The exact structured service result was unavailable.")
+                        log.exception("Structured evidence lookup failed for direct RAG turn")
+            except Exception:
+                warnings.append("Current structured member facts were unavailable.")
+                log.exception("Member profile lookup failed for direct RAG turn")
+
+    rag_result: RagResult | None = None
+    retrieval_status = "unavailable"
+    try:
+        rag_result = retrieve_plan_context(
+            session_id=session_id,
+            query=query,
+            supabase_client=_supabase,
+            session_pk_resolver=lambda value: _db_session_pk.get(value),
+        )
+        retrieval_status = "ok" if rag_result.chunks else "no_relevant_context"
+        resolved_plan = rag_result.resolved_plan or resolved_plan
+        tool_results.append(
+            {
+                "tool": "search_plan_knowledge",
+                "args": {"question": query},
+                "result": _rag_tool_summary(
+                    rag_result,
+                    question=query,
+                    status=retrieval_status,
+                ),
+            }
+        )
+        if not rag_result.chunks:
+            warnings.append("No relevant plan context was retrieved; do not guess.")
+    except RagError:
+        warnings.append("Detailed plan requirements are temporarily unavailable; do not guess.")
+        tool_results.append(
+            {
+                "tool": "search_plan_knowledge",
+                "args": {"question": query},
+                "result": _rag_tool_summary(
+                    None,
+                    question=query,
+                    status="unavailable",
+                    message="Plan knowledge was unavailable.",
+                ),
+            }
+        )
+        log.exception("Direct RAG retrieval failed")
+    except Exception:
+        warnings.append("Detailed plan requirements are temporarily unavailable; do not guess.")
+        tool_results.append(
+            {
+                "tool": "search_plan_knowledge",
+                "args": {"question": query},
+                "result": _rag_tool_summary(
+                    None,
+                    question=query,
+                    status="unavailable",
+                    message="Plan knowledge was unavailable.",
+                ),
+            }
+        )
+        log.exception("Direct RAG retrieval failed unexpectedly")
+
+    total_rag_ms = round((time.perf_counter() - rag_started) * 1000.0, 2)
+    if rag_result is None or not rag_result.chunks:
+        log_analytics_event(
+            event_type="rag_retrieval",
+            data={
+                "session_id": session_id,
+                "rag_used": True,
+                "plan_id": resolved_plan.get("plan_id"),
+                "document_ids": [],
+                "chunk_ids": [],
+                "sections": [],
+                "embedding_ms": (
+                    rag_result.timings_ms.get("embedding_ms", 0.0)
+                    if rag_result
+                    else 0.0
+                ),
+                "embedding_cache_hit": bool(
+                    rag_result and rag_result.timings_ms.get("embedding_cache_hit", 0.0)
+                ),
+                "retrieval_ms": (
+                    rag_result.timings_ms.get("search_ms", 0.0)
+                    if rag_result
+                    else 0.0
+                ),
+                "total_rag_ms": total_rag_ms,
+                "result_count": 0,
+                "confidence": 0.0,
+                "route_reason": rag_route.reason,
+                "status": retrieval_status,
+            },
+        )
+        if rag_route.mode == "rag":
+            return (
+                "I could not retrieve the relevant plan details right now, so I do not want to guess. Please try again or ask for a representative.",
+                tool_results,
+                {
+                    "llm_ms": 0.0,
+                    "tool_ms": 0.0,
+                    "rag_ms": total_rag_ms,
+                },
+                rag_result,
+            )
+
+    evidence = build_evidence(
+        route=rag_route,
+        structured_facts=structured_facts,
+        resolved_plan=resolved_plan,
+        rag_result=rag_result,
+        warnings=warnings,
+    )
+    try:
+        reply_text, generation_timing = generate_evidence_response(
+            text,
+            evidence.prompt_for(text),
+        )
+    except Exception:
+        log.exception("Direct evidence generation failed")
+        reply_text = (
+            "I could not complete that plan explanation right now. "
+            "Please try again or ask for a representative."
+        )
+        generation_timing = {"llm_ms": 0.0, "tool_ms": 0.0}
+
+    log_analytics_event(
+        event_type="rag_retrieval",
+        data={
+            "session_id": session_id,
+            "rag_used": True,
+            "plan_id": resolved_plan.get("plan_id"),
+            "document_ids": (
+                sorted({chunk.document_id for chunk in rag_result.chunks})
+                if rag_result
+                else []
+            ),
+            "chunk_ids": (
+                [chunk.chunk_id for chunk in rag_result.chunks]
+                if rag_result
+                else []
+            ),
+            "sections": rag_result.sections if rag_result else [],
+            "embedding_ms": (
+                rag_result.timings_ms.get("embedding_ms", 0.0)
+                if rag_result
+                else 0.0
+            ),
+            "embedding_cache_hit": bool(
+                rag_result and rag_result.timings_ms.get("embedding_cache_hit", 0.0)
+            ),
+            "retrieval_ms": (
+                rag_result.timings_ms.get("search_ms", 0.0)
+                if rag_result
+                else 0.0
+            ),
+            "total_rag_ms": total_rag_ms,
+            "result_count": len(rag_result.chunks) if rag_result else 0,
+            "confidence": rag_result.confidence if rag_result else 0.0,
+            "route_reason": rag_route.reason,
+            "status": retrieval_status,
+        },
+    )
+    return (
+        reply_text,
+        tool_results,
+        {
+            **generation_timing,
+            "rag_ms": total_rag_ms,
+            "embedding_ms": (
+                rag_result.timings_ms.get("embedding_ms", 0.0)
+                if rag_result
+                else 0.0
+            ),
+            "retrieval_ms": (
+                rag_result.timings_ms.get("search_ms", 0.0)
+                if rag_result
+                else 0.0
+            ),
+        },
+        rag_result,
+    )
+
+
 def _run_agent_turn(
     text: str,
     session_id: str,
@@ -586,13 +1022,20 @@ def _run_agent_turn(
         member_id=member_id,
         procedure_code=procedure_code,
     )
-    # P1.1: Select graph based on auth state — pre-auth gets 1 tool, post-auth gets all 8
+    # P1.1: Select graph based on auth state — pre-auth gets 1 tool, post-auth gets the full tool set
     active_graph = get_graph(is_authenticated=member_id is not None)
     reply_text: str = ""
     tool_results: list[dict] = []
     pending_calls: dict[str, dict] = {}
 
     # Latency checkpoints
+    model_started = time.perf_counter()
+    log_latency_event(
+        "model_request_start",
+        session_id=session_id,
+        path="langgraph_agent",
+    )
+    first_model_token_at: float | None = None
     t_llm_start: float | None = None
     t_llm_end:   float | None = None
     t_tool_total: float = 0.0
@@ -667,6 +1110,21 @@ def _run_agent_turn(
                 elif node_name == "agent":
                     for msg in msgs:
                         if isinstance(msg, AIMessage):
+                            if first_model_token_at is None and (
+                                msg.content or getattr(msg, "tool_calls", [])
+                            ):
+                                first_model_token_at = time.perf_counter()
+                                log_latency_event(
+                                    "first_model_token",
+                                    session_id=session_id,
+                                    ttft_ms=(first_model_token_at - model_started) * 1000.0,
+                                    path="langgraph_agent",
+                                    output_type=(
+                                        "tool_call"
+                                        if getattr(msg, "tool_calls", [])
+                                        else "text"
+                                    ),
+                                )
                             if t_llm_start is None:
                                 t_llm_start = time.perf_counter()
                             t_llm_end = time.perf_counter()
@@ -685,6 +1143,13 @@ def _run_agent_turn(
                                     reply_text = str(msg.content)
 
     except Exception as exc:
+        log_latency_event(
+            "model_complete",
+            session_id=session_id,
+            duration_ms=(time.perf_counter() - model_started) * 1000.0,
+            status="error",
+            path="langgraph_agent",
+        )
         err_str = str(exc)
         if "429" in err_str or "rate_limit" in err_str.lower():
             raise HTTPException(
@@ -719,8 +1184,29 @@ def _run_agent_turn(
         reply_text = re.sub(r"^#+\s*", "", reply_text, flags=re.MULTILINE)
         reply_text = re.sub(r" +", " ", reply_text).strip()
 
-    llm_ms   = round((t_llm_end - t_llm_start) * 1000.0, 2) if t_llm_start and t_llm_end else 0.0
-    timing   = {"llm_ms": llm_ms, "tool_ms": round(t_tool_total, 2)}
+    llm_ms = (
+        round((t_llm_end - t_llm_start) * 1000.0, 2)
+        if t_llm_start and t_llm_end
+        else 0.0
+    )
+    model_ms = round((time.perf_counter() - model_started) * 1000.0, 2)
+    log_latency_event(
+        "model_complete",
+        session_id=session_id,
+        duration_ms=model_ms,
+        status="success",
+        path="langgraph_agent",
+    )
+    timing = {
+        "llm_ms": llm_ms,
+        "ttft_ms": round(
+            (first_model_token_at - model_started) * 1000.0
+            if first_model_token_at is not None
+            else model_ms,
+            2,
+        ),
+        "tool_ms": round(t_tool_total, 2),
+    }
     return reply_text, tool_results, timing
 
 
@@ -734,22 +1220,130 @@ def health():
     return {"status": "ok"}
 
 
+@app.post("/agent/debug/rag")
+def rag_debug(body: RagDebugRequest):
+    """Return plan-scoped retrieval diagnostics in development only.
+
+    This endpoint intentionally uses the server-side API-session map and does
+    not accept a plan or member identifier from the caller. It remains a
+    diagnostic surface; the live agent uses the same retrieval service through
+    its deterministic direct evidence path.
+    """
+    if not _rag_debug_enabled():
+        raise HTTPException(status_code=404, detail="Not found")
+    if not body.query.strip():
+        raise HTTPException(status_code=422, detail="query must not be empty")
+
+    try:
+        result = retrieve_plan_context(
+            session_id=body.session_id,
+            query=body.query,
+            supabase_client=_supabase,
+            session_pk_resolver=lambda session_id: _db_session_pk.get(session_id),
+        )
+    except RagAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except RagDisabledError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PlanIsolationError as exc:
+        log.error("RAG plan-isolation check failed: %s", exc)
+        raise HTTPException(
+            status_code=500,
+            detail="RAG plan isolation check failed.",
+        ) from exc
+    except RagError as exc:
+        log.error("RAG debug retrieval failed: %s", exc)
+        raise HTTPException(
+            status_code=503,
+            detail="RAG retrieval is temporarily unavailable.",
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    return result.as_dict()
+
+
+_CLIENT_LATENCY_METRICS = frozenset(
+    {
+        "request_to_first_text_ms",
+        "eos_to_first_text_ms",
+        "request_to_first_audio_ms",
+        "eos_to_first_audio_ms",
+    }
+)
+
+
+@app.post("/agent/analytics/latency")
+def client_latency(body: ClientLatencyRequest):
+    """Accept browser-side voice timing without storing speech or PII."""
+    if body.metric not in _CLIENT_LATENCY_METRICS:
+        raise HTTPException(status_code=422, detail="Unsupported latency metric")
+    log_latency_event(
+        "client_latency",
+        session_id=body.session_id,
+        turn_id=body.turn_id,
+        metric=body.metric,
+        duration_ms=body.duration_ms,
+        input_mode=body.input_mode,
+        source="browser",
+    )
+    return {"accepted": True}
+
+
 @app.get("/agent/analytics")
 def agent_analytics():
     """
     Retrieve performance analytics, call counts, average latencies, and tool breakdowns.
     """
+    def percentile(values: list[float], fraction: float) -> float | None:
+        if not values:
+            return None
+        ordered = sorted(values)
+        position = (len(ordered) - 1) * fraction
+        lower = int(position)
+        upper = min(lower + 1, len(ordered) - 1)
+        weight = position - lower
+        value = ordered[lower] + (ordered[upper] - ordered[lower]) * weight
+        return round(value, 2)
+
+    def latency_distribution(values: list[float]) -> dict[str, Any]:
+        return {
+            "count": len(values),
+            "p50_ms": percentile(values, 0.50),
+            "p95_ms": percentile(values, 0.95),
+        }
+
+    empty_latency = {
+        "rag_used_rate": 0.0,
+        "embedding_cache_hit_rate": 0.0,
+        "low_confidence_count": 0,
+        "rag_failure_count": 0,
+        "rag_total": latency_distribution([]),
+        "embedding": latency_distribution([]),
+        "retrieval": latency_distribution([]),
+        "eos_to_first_text": latency_distribution([]),
+        "eos_to_first_audio": latency_distribution([]),
+    }
     if not os.path.exists(ANALYTICS_LOG_PATH):
         return {
             "total_turns": 0,
             "total_tool_executions": 0,
             "avg_turn_duration_ms": 0.0,
             "tools_breakdown": {},
+            "latency": empty_latency,
             "recent_events": [],
         }
 
     turns = []
     tools = []
+    rag_total_values: list[float] = []
+    embedding_values: list[float] = []
+    retrieval_values: list[float] = []
+    cache_observations: list[bool] = []
+    eos_to_first_text_values: list[float] = []
+    eos_to_first_audio_values: list[float] = []
+    low_confidence_count = 0
+    rag_failure_count = 0
     
     try:
         with open(ANALYTICS_LOG_PATH, "r", encoding="utf-8") as f:
@@ -759,10 +1353,45 @@ def agent_analytics():
                     continue
                 try:
                     record = json.loads(line)
-                    if record.get("event_type") == "agent_turn":
+                    event_type = record.get("event_type")
+                    if event_type == "agent_turn":
                         turns.append(record)
-                    elif record.get("event_type") == "tool_execution":
+                    elif event_type == "tool_execution":
                         tools.append(record)
+                    elif event_type == "rag_retrieval":
+                        for target, key in (
+                            (rag_total_values, "total_rag_ms"),
+                            (embedding_values, "embedding_ms"),
+                            (retrieval_values, "retrieval_ms"),
+                        ):
+                            try:
+                                value = float(record.get(key))
+                            except (TypeError, ValueError):
+                                continue
+                            if value >= 0:
+                                target.append(value)
+                        try:
+                            if float(record.get("confidence", 0.0)) < 0.5:
+                                low_confidence_count += 1
+                        except (TypeError, ValueError):
+                            low_confidence_count += 1
+                        if record.get("status") in {"unavailable", "error"}:
+                            rag_failure_count += 1
+                    elif event_type == "embedding_end":
+                        if "cache_hit" in record:
+                            cache_observations.append(bool(record.get("cache_hit")))
+                    elif event_type == "client_latency":
+                        metric = record.get("metric")
+                        try:
+                            duration = float(record.get("duration_ms"))
+                        except (TypeError, ValueError):
+                            continue
+                        if duration < 0:
+                            continue
+                        if metric == "eos_to_first_text_ms":
+                            eos_to_first_text_values.append(duration)
+                        elif metric == "eos_to_first_audio_ms":
+                            eos_to_first_audio_values.append(duration)
                 except json.JSONDecodeError:
                     continue
     except Exception as exc:
@@ -785,11 +1414,29 @@ def agent_analytics():
             tool_stats[t_name]["total_duration_ms"] / tool_stats[t_name]["count"], 2
         )
 
+    rag_turn_count = sum(1 for turn in turns if turn.get("rag_used") is True)
+    latency_summary = {
+        "rag_used_rate": round(rag_turn_count / len(turns), 4) if turns else 0.0,
+        "embedding_cache_hit_rate": round(
+            sum(cache_observations) / len(cache_observations), 4
+        )
+        if cache_observations
+        else 0.0,
+        "low_confidence_count": low_confidence_count,
+        "rag_failure_count": rag_failure_count,
+        "rag_total": latency_distribution(rag_total_values),
+        "embedding": latency_distribution(embedding_values),
+        "retrieval": latency_distribution(retrieval_values),
+        "eos_to_first_text": latency_distribution(eos_to_first_text_values),
+        "eos_to_first_audio": latency_distribution(eos_to_first_audio_values),
+    }
+
     return {
         "total_turns": len(turns),
         "total_tool_executions": len(tools),
         "avg_turn_duration_ms": round(avg_turn_ms, 2),
         "tools_breakdown": tool_stats,
+        "latency": latency_summary,
         "recent_turns": turns[-10:],
     }
 
@@ -807,16 +1454,38 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
     if not body.text.strip():
         raise HTTPException(status_code=422, detail="text must not be empty")
 
+    request_started = time.perf_counter()
     emergency = detect_emergency(body.text)
     t_sess_token  = active_session_id.set(body.session_id)
     t_tools_token = current_turn_tools.set([])
     turn_id       = new_turn_id()
     t_tid_token   = current_turn_id.set(turn_id)
+    rag_used = False
+    sources: list[dict[str, Any]] = []
+    log_latency_event(
+        "request_received",
+        session_id=body.session_id,
+        input_mode=body.client_input_mode,
+        client_eos_present=body.client_eos_at_ms is not None,
+        path="message",
+    )
 
     try:
         # P0 safety guard: this branch runs before session lookup, auth, graph,
         # coverage, provider, or appointment processing.
         if emergency["is_emergency"]:
+            emergency_duration_ms = round(
+                (time.perf_counter() - request_started) * 1000.0,
+                2,
+            )
+            log_latency_event(
+                "response_complete",
+                session_id=body.session_id,
+                duration_ms=emergency_duration_ms,
+                status="success",
+                path="message",
+                response_kind="emergency",
+            )
             log_analytics_event(
                 event_type="emergency_detected",
                 data={
@@ -840,9 +1509,10 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
                     "pending_booking_confirmed": False,
                 },
                 safety_flags=["emergency_detected"],
+                timing={"total_duration_ms": emergency_duration_ms},
             )
 
-        t_start = time.perf_counter()
+        t_start = request_started
 
         # 1. Ensure DB session row exists
         t0_db = time.perf_counter()
@@ -860,11 +1530,41 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
             }
         )
         auth_stage = routing_state.auth_stage or _auth_stage_for(body.session_id)
+        routing_started = time.perf_counter()
+        log_latency_event(
+            "routing_start",
+            session_id=body.session_id,
+            path="message",
+        )
         decision = route_intent(body.text, routing_state)
+        rag_route = classify_rag_need(
+            body.text,
+            routing_state,
+            current_intent=decision.intent,
+        )
+        routing_ms = round((time.perf_counter() - routing_started) * 1000.0, 2)
+        log_latency_event(
+            "routing_end",
+            session_id=body.session_id,
+            duration_ms=routing_ms,
+            status="success",
+            path="message",
+            intent=decision.intent,
+            rag_mode=rag_route.mode,
+        )
         response_intent: str | None = decision.intent
         log_analytics_event(
             event_type="intent_classified",
             data={"session_id": body.session_id, "intent": decision.intent},
+        )
+        log_analytics_event(
+            event_type="rag_route",
+            data={
+                "session_id": body.session_id,
+                "use_rag": rag_route.use_rag,
+                "mode": rag_route.mode,
+                "reason": rag_route.reason,
+            },
         )
 
         pre_turn_results: list[dict] = []
@@ -880,10 +1580,11 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
                 "args": {},
                 "result": {"type": "live_agent", "status": "mock_handoff"},
             })
-        if routing_state.authenticated and decision.intent in {
-            "coverage_check",
-            "cost_estimate",
-        }:
+        if (
+            routing_state.authenticated
+            and decision.intent in {"coverage_check", "cost_estimate"}
+            and not (rag_route.use_rag and rag_route.mode == "rag")
+        ):
             procedure_resolution = _resolve_requested_procedure(body.text, routing_state)
             pre_turn_results.append({
                 "tool": "resolve_procedure_alias",
@@ -910,6 +1611,7 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
         if (
             routing_state.authenticated
             and not direct_handoff
+            and not routing_state.pending_procedure_clarification
             and routing_state.current_step == "choose_provider"
             and routing_state.provider_options
         ):
@@ -977,6 +1679,19 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
             tool_results = pre_turn_results
             turn_timing = {"llm_ms": 0.0, "tool_ms": 0.0}
             agent_turn_ms = 0.0
+        elif rag_route.use_rag:
+            t0_agent = time.perf_counter()
+            direct_reply, rag_tool_results, turn_timing, rag_result = _run_direct_rag_turn(
+                body.text,
+                body.session_id,
+                rag_route,
+                procedure_code=procedure_code,
+            )
+            reply_text = direct_reply
+            tool_results = pre_turn_results + rag_tool_results
+            agent_turn_ms = (time.perf_counter() - t0_agent) * 1000.0
+            rag_used = True
+            sources = _rag_sources(rag_result)
         elif direct_handoff:
             reply_text = (
                 "I can connect you with a representative. This prototype does not "
@@ -1077,6 +1792,17 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
             agent_turn_ms = (time.perf_counter() - t0_agent) * 1000.0
 
         reply_text = normalize_datetime_text(reply_text or "")
+        first_text_ms = round(
+            (time.perf_counter() - request_started) * 1000.0,
+            2,
+        )
+        log_latency_event(
+            "first_text",
+            session_id=body.session_id,
+            duration_ms=first_text_ms,
+            status="success",
+            path="message",
+        )
 
         _update_auth_stage(
             body.session_id, body.text, tool_results, current_stage=auth_stage
@@ -1092,11 +1818,24 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
         # 3. Synthesize speech via Google Cloud TTS (best-effort; falls back to browser TTS on failure)
         import base64 as _b64
         audio_content: str | None = None
+        tts_ms = 0.0
         effective_reply = reply_text or "(no reply generated)"
         if effective_reply.strip():
             t0_tts = time.perf_counter()
+            log_latency_event(
+                "tts_request_start",
+                session_id=body.session_id,
+                path="message",
+            )
             tts_bytes = synthesize_speech(effective_reply)
             tts_ms = (time.perf_counter() - t0_tts) * 1000.0
+            log_latency_event(
+                "tts_request_end",
+                session_id=body.session_id,
+                duration_ms=tts_ms,
+                status="success" if tts_bytes else "fallback_browser",
+                path="message",
+            )
             if tts_bytes:
                 audio_content = _b64.b64encode(tts_bytes).decode("utf-8")
                 log.info("Cloud TTS synthesized %d bytes in %.1fms", len(tts_bytes), tts_ms)
@@ -1111,6 +1850,22 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
         )
 
         total_duration_ms = (time.perf_counter() - t_start) * 1000.0
+        response_timing: dict[str, float] = {
+            "db_session_ms": round(db_session_ms, 2),
+            "routing_ms": routing_ms,
+            "agent_turn_ms": round(agent_turn_ms, 2),
+            "llm_ms": round(float(turn_timing.get("llm_ms", 0.0)), 2),
+            "ttft_ms": round(float(turn_timing.get("ttft_ms", 0.0)), 2),
+            "tool_ms": round(float(turn_timing.get("tool_ms", 0.0)), 2),
+            "first_text_ms": first_text_ms,
+            "tts_ms": round(tts_ms, 2),
+            "total_duration_ms": round(total_duration_ms, 2),
+        }
+        for timing_key in ("rag_ms", "embedding_ms", "retrieval_ms"):
+            if timing_key in turn_timing:
+                response_timing[timing_key] = round(
+                    float(turn_timing[timing_key]), 2
+                )
 
         log.info(
             "Turn %s completed in %.2fms | db=%.1fms llm=%.1fms tools=%.1fms | tools=%d | session=%s",
@@ -1146,9 +1901,15 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
                 "tool_count": len(tool_results),
                 "db_session_ms": round(db_session_ms, 2),
                 "agent_turn_ms": round(agent_turn_ms, 2),
+                "routing_ms": routing_ms,
                 "llm_ms":        turn_timing["llm_ms"],
+                "ttft_ms":       turn_timing.get("ttft_ms", 0.0),
                 "tool_ms":       turn_timing["tool_ms"],
+                "first_text_ms": first_text_ms,
+                "tts_ms":         round(tts_ms, 2),
                 "total_duration_ms": round(total_duration_ms, 2),
+                "rag_used": rag_used,
+                "input_mode": body.client_input_mode,
                 "frontend_fetch_latency_ms": (
                     round(time.time() * 1000 - body.client_started_at_ms, 2)
                     if body.client_started_at_ms else None
@@ -1178,9 +1939,24 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
             "intent": response_intent,
             "session_state": _public_session_state(state),
             "ui_actions": _ui_actions_for(state),
+            "rag_used": rag_used,
+            "sources": sources,
+            "timing": response_timing,
         }
         if audio_content is not None:
             response_kwargs["audio_content"] = audio_content
+
+        log_latency_event(
+            "response_complete",
+            session_id=body.session_id,
+            duration_ms=total_duration_ms,
+            status="success",
+            path="message",
+            response_kind="message",
+            rag_used=rag_used,
+            first_text_ms=first_text_ms,
+            tts_ms=round(tts_ms, 2),
+        )
 
         return MessageResponse(**response_kwargs)
     finally:
@@ -1198,6 +1974,7 @@ def agent_stream(body: MessageRequest):
     if not body.text.strip():
         raise HTTPException(status_code=422, detail="text must not be empty")
 
+    request_started = time.perf_counter()
     emergency = detect_emergency(body.text)
 
     # Prepare the response under the request context. A sync generator may be
@@ -1206,6 +1983,20 @@ def agent_stream(body: MessageRequest):
     t_sess_token = active_session_id.set(body.session_id)
     t_tools_token = current_turn_tools.set([])
     t_tid_token = current_turn_id.set(new_turn_id())
+    stream_turn_id = current_turn_id.get()
+    rag_used = False
+    sources: list[dict[str, Any]] = []
+    stream_turn_timing: dict[str, float] = {}
+    routing_ms = 0.0
+    first_text_ms = 0.0
+    log_latency_event(
+        "request_received",
+        session_id=body.session_id,
+        turn_id=stream_turn_id,
+        input_mode=body.client_input_mode,
+        client_eos_present=body.client_eos_at_ms is not None,
+        path="stream",
+    )
     try:
         if emergency["is_emergency"]:
             reply_text = EMERGENCY_REPLY
@@ -1224,6 +2015,25 @@ def agent_stream(body: MessageRequest):
                 },
                 "ui_actions": [],
                 "safety_flags": ["emergency_detected"],
+                "rag_used": False,
+                "sources": [],
+            }
+            first_text_ms = round(
+                (time.perf_counter() - request_started) * 1000.0,
+                2,
+            )
+            log_latency_event(
+                "first_text",
+                session_id=body.session_id,
+                turn_id=stream_turn_id,
+                duration_ms=first_text_ms,
+                status="success",
+                path="stream",
+            )
+            metadata["timing"] = {
+                "routing_ms": 0.0,
+                "ttft_ms": 0.0,
+                "first_text_ms": first_text_ms,
             }
         else:
             # Keep stream session setup consistent with /agent/message.
@@ -1238,7 +2048,42 @@ def agent_stream(body: MessageRequest):
                     ),
                 }
             )
+            routing_started = time.perf_counter()
+            log_latency_event(
+                "routing_start",
+                session_id=body.session_id,
+                turn_id=stream_turn_id,
+                path="stream",
+            )
             decision = route_intent(body.text, routing_state)
+            rag_route = classify_rag_need(
+                body.text,
+                routing_state,
+                current_intent=decision.intent,
+            )
+            routing_ms = round(
+                (time.perf_counter() - routing_started) * 1000.0,
+                2,
+            )
+            log_latency_event(
+                "routing_end",
+                session_id=body.session_id,
+                turn_id=stream_turn_id,
+                duration_ms=routing_ms,
+                status="success",
+                path="stream",
+                intent=decision.intent,
+                rag_mode=rag_route.mode,
+            )
+            log_analytics_event(
+                event_type="rag_route",
+                data={
+                    "session_id": body.session_id,
+                    "use_rag": rag_route.use_rag,
+                    "mode": rag_route.mode,
+                    "reason": rag_route.reason,
+                },
+            )
             pre_turn_results: list[dict] = []
             procedure_code: str | None = None
             direct_clarification = False
@@ -1252,10 +2097,11 @@ def agent_stream(body: MessageRequest):
                     "args": {},
                     "result": {"type": "live_agent", "status": "mock_handoff"},
                 })
-            if routing_state.authenticated and decision.intent in {
-                "coverage_check",
-                "cost_estimate",
-            }:
+            if (
+                routing_state.authenticated
+                and decision.intent in {"coverage_check", "cost_estimate"}
+                and not (rag_route.use_rag and rag_route.mode == "rag")
+            ):
                 procedure_resolution = _resolve_requested_procedure(body.text, routing_state)
                 pre_turn_results.append({
                     "tool": "resolve_procedure_alias",
@@ -1270,6 +2116,7 @@ def agent_stream(body: MessageRequest):
             if (
                 routing_state.authenticated
                 and not direct_handoff
+                and not routing_state.pending_procedure_clarification
                 and routing_state.current_step == "choose_provider"
                 and routing_state.provider_options
             ):
@@ -1328,6 +2175,17 @@ def agent_stream(body: MessageRequest):
                     reply_text = "Which specific procedure would you like me to check?"
                 tool_results = pre_turn_results
                 structured_data = _pick_structured_data(tool_results)
+            elif rag_route.use_rag:
+                direct_reply, rag_tool_results, stream_turn_timing, rag_result = _run_direct_rag_turn(
+                    body.text,
+                    body.session_id,
+                    rag_route,
+                    procedure_code=procedure_code,
+                )
+                reply_text = direct_reply
+                tool_results = pre_turn_results + rag_tool_results
+                rag_used = True
+                sources = _rag_sources(rag_result)
             elif direct_handoff:
                 reply_text = (
                     "I can connect you with a representative. This prototype does not "
@@ -1373,7 +2231,7 @@ def agent_stream(body: MessageRequest):
                 # _run_agent_turn returns (reply, tools, timing); the timing
                 # value was previously omitted here and caused tuple-unpack
                 # failures for every stream request.
-                reply_text, agent_tool_results, _turn_timing = _run_agent_turn(
+                reply_text, agent_tool_results, stream_turn_timing = _run_agent_turn(
                     body.text,
                     body.session_id,
                     procedure_code=procedure_code,
@@ -1415,6 +2273,18 @@ def agent_stream(body: MessageRequest):
                     )
                 tool_results = pre_turn_results + agent_tool_results
             reply_text = normalize_datetime_text(reply_text or "")
+            first_text_ms = round(
+                (time.perf_counter() - request_started) * 1000.0,
+                2,
+            )
+            log_latency_event(
+                "first_text",
+                session_id=body.session_id,
+                turn_id=stream_turn_id,
+                duration_ms=first_text_ms,
+                status="success",
+                path="stream",
+            )
             structured_data = (
                 {"type": "find_innetwork_providers", "data": provider_options_for_response}
                 if provider_options_for_response
@@ -1438,24 +2308,73 @@ def agent_stream(body: MessageRequest):
                 "session_state": _public_session_state(state),
                 "ui_actions": _ui_actions_for(state),
                 "safety_flags": [],
+                "rag_used": rag_used,
+                "sources": sources,
+                "timing": {
+                    "routing_ms": routing_ms,
+                    "ttft_ms": round(float(stream_turn_timing.get("ttft_ms", 0.0)), 2),
+                    "first_text_ms": first_text_ms,
+                    **{
+                        key: round(float(stream_turn_timing[key]), 2)
+                        for key in ("rag_ms", "embedding_ms", "retrieval_ms")
+                        if key in stream_turn_timing
+                    },
+                },
             }
     finally:
         active_session_id.reset(t_sess_token)
         current_turn_tools.reset(t_tools_token)
         current_turn_id.reset(t_tid_token)
 
-    events = [
-        f"data: {json.dumps({'type': 'token', 'content': reply_text})}\n\n",
-    ]
+    events: list[str] = []
+    if rag_used:
+        events.append(
+            f"data: {json.dumps({'type': 'status', 'status': 'checking_plan'})}\n\n"
+        )
+    for source in sources:
+        events.append(
+            f"data: {json.dumps({'type': 'source', 'source': source})}\n\n"
+        )
+    events.extend(
+        [
+            f"data: {json.dumps({'type': 'text_delta', 'text': reply_text})}\n\n",
+            # Preserve the original event shape for existing stream clients.
+            f"data: {json.dumps({'type': 'token', 'content': reply_text})}\n\n",
+        ]
+    )
     if structured_data:
         events.append(
             f"data: {json.dumps({'type': 'structured_data', 'data': structured_data})}\n\n"
         )
     events.append(f"data: {json.dumps({'type': 'metadata', **metadata})}\n\n")
+    events.append(f"data: {json.dumps({'type': 'done', **metadata})}\n\n")
     events.append("data: [DONE]\n\n")
 
     def event_generator():
-        yield from events
+        stream_started = time.perf_counter()
+        log_latency_event(
+            "response_stream_start",
+            session_id=body.session_id,
+            turn_id=stream_turn_id,
+            duration_ms=(stream_started - request_started) * 1000.0,
+            status="success",
+            path="stream",
+        )
+        completed = False
+        try:
+            yield from events
+            completed = True
+        finally:
+            log_latency_event(
+                "response_complete",
+                session_id=body.session_id,
+                turn_id=stream_turn_id,
+                duration_ms=(time.perf_counter() - request_started) * 1000.0,
+                status="success" if completed else "aborted",
+                path="stream",
+                rag_used=rag_used,
+                first_text_ms=first_text_ms,
+            )
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 

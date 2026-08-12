@@ -18,7 +18,7 @@ export function useSpeechSynthesis() {
     setIsSpeaking(false);
   }, []);
 
-  const speak = useCallback((text, audioContent = null) => {
+  const speak = useCallback((text, audioContent = null, options = {}) => {
     cancel();
     if (audioContent) {
       try {
@@ -28,7 +28,10 @@ export function useSpeechSynthesis() {
         const audio = new Audio(url);
         urlRef.current = url;
         audioRef.current = audio;
-        audio.onplay = () => setIsSpeaking(true);
+        audio.onplay = () => {
+          setIsSpeaking(true);
+          options.onStart?.('audio');
+        };
         audio.onended = () => {
           setIsSpeaking(false);
           URL.revokeObjectURL(url);
@@ -53,7 +56,10 @@ export function useSpeechSynthesis() {
       .trim();
     const utterance = new SpeechSynthesisUtterance(cleanText);
     utterance.rate = 1;
-    utterance.onstart = () => setIsSpeaking(true);
+    utterance.onstart = () => {
+      setIsSpeaking(true);
+      options.onStart?.('browser');
+    };
     utterance.onend = () => setIsSpeaking(false);
     utterance.onerror = () => setIsSpeaking(false);
     window.speechSynthesis.speak(utterance);
