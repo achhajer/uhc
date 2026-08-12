@@ -70,6 +70,9 @@ class RagConfig:
     embedding_batch_size: int = 16
     embedding_timeout_ms: int = 60_000
     query_embedding_cache_size: int = 512
+    # A short-lived server-side identity cache removes repeated session ->
+    # member -> plan reads while retaining a bounded revalidation window.
+    identity_cache_ttl_ms: int = 300_000
     top_k: int = 6
     final_chunks: int = 4
     max_context_tokens: int = 1_800
@@ -98,6 +101,9 @@ class RagConfig:
             ),
             query_embedding_cache_size=_env_int(
                 "RAG_QUERY_EMBEDDING_CACHE_SIZE", 512
+            ),
+            identity_cache_ttl_ms=_env_int(
+                "RAG_IDENTITY_CACHE_TTL_MS", 300_000
             ),
             top_k=_env_int("RAG_TOP_K", 6),
             final_chunks=_env_int("RAG_FINAL_CHUNKS", 4),

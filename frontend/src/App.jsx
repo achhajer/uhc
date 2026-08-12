@@ -15,6 +15,7 @@ import BookingConfirmationPrompt from './components/BookingConfirmationPrompt';
 import BookingConfirmationCard from './components/BookingConfirmationCard';
 import PlanSources from './components/PlanSources';
 import {
+  reportAudioTrace,
   reportClientLatency,
   selectProvider,
   selectSlot,
@@ -75,7 +76,7 @@ export default function App() {
   const cancelActiveTurn = useCallback(() => {
     activeTurnAbortRef.current?.abort();
     activeTurnAbortRef.current = null;
-    cancel();
+    cancel('barge_in');
   }, [cancel]);
 
   const applyResponse = useCallback((data, clientContext = null, audioAlreadyStarted = false) => {
@@ -127,6 +128,9 @@ export default function App() {
         speak(data.reply_text, data.audio_content, {
           sessionId,
           turnId: data.turn_id,
+          onTrace: (trace) => {
+            reportAudioTrace(sessionId, data.turn_id, trace, clientContext?.inputMode || 'typed');
+          },
           onStart: (_provider, timing = {}) => {
             if (!clientContext?.requestStartedAtMs || !data?.turn_id) return;
             const audioStartedAtMs = timing.startedAtMs || Date.now();
@@ -224,6 +228,17 @@ export default function App() {
             streamingAudioSupported = startStreaming(event.audio_mime_type || 'audio/ogg; codecs="opus"', {
               sessionId,
               turnId: streamingTurnId,
+              onUnsupported: ({ reason, requestedMimeType }) => {
+                reportAudioTrace(sessionId, streamingTurnId, {
+                  trace_version: 1,
+                  audio_transport: 'streaming_unavailable',
+                  audio_mime_type: requestedMimeType,
+                  audio_context_state: reason,
+                }, inputMode);
+              },
+              onTrace: (trace) => {
+                reportAudioTrace(sessionId, streamingTurnId, trace, inputMode);
+              },
               onStart: (_provider, timing = {}) => {
                 if (!streamingTurnId) return;
                 const audioStartedAtMs = timing.startedAtMs || Date.now();
@@ -257,6 +272,20 @@ export default function App() {
                     inputMode,
                   );
                 }
+                const trace = timing.trace || {};
+                for (const [metric, value] of [
+                  ['client_first_audio_startup_ms', trace.client_audio_startup_ms],
+                  ['server_audio_to_speaker_ms', trace.server_audio_to_speaker_ms],
+                  ['network_first_audio_ms', trace.network_first_audio_ms],
+                  ['decode_first_chunk_ms', trace.decode_first_chunk_ms],
+                  ['buffer_wait_before_play_ms', trace.buffer_wait_before_play_ms],
+                  ['audio_context_resume_ms', trace.audio_context_resume_ms],
+                  ['scheduling_wait_ms', trace.scheduling_wait_ms],
+                ]) {
+                  if (Number.isFinite(value)) {
+                    reportClientLatency(sessionId, streamingTurnId, metric, value, inputMode);
+                  }
+                }
               },
             });
           } else if (event.type === 'audio_chunk') {
@@ -284,6 +313,9 @@ export default function App() {
               return appendStreamingChunk(event.audio_content, {
                 sessionId,
                 turnId: event.turn_id || streamingTurnId,
+              }, {
+                serverAudioCreatedAtMs: event.server_audio_created_at_ms,
+                serverAudioCreatedMs: event.server_audio_created_ms,
               }).then((accepted) => {
                 if (accepted) streamingAudioStarted = true;
               });

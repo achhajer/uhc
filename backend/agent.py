@@ -48,7 +48,11 @@ from booking_guard import (
 )
 from logger import active_session_id, log_latency_event
 from session_state import get_session_state, save_session_state
-from rag.retriever import RagError, retrieve_plan_context
+from rag.retriever import (
+    RagError,
+    get_cached_authenticated_plan_session,
+    retrieve_plan_context,
+)
 
 
 # The model may propose a member_id in a tool call, but authenticated identity
@@ -381,6 +385,13 @@ def search_plan_knowledge(question: str) -> dict:
             session_id=session_id,
             query=question.strip(),
             session_pk_resolver=lambda value: _session_pk_map.get(value),
+            authenticated_plan_resolver=(
+                lambda value, ttl_ms: get_cached_authenticated_plan_session(
+                    value,
+                    db_session_id=_session_pk_map.get(value),
+                    ttl_ms=ttl_ms,
+                )
+            ),
         )
     except RagError:
         return {

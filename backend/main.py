@@ -38,6 +38,8 @@ import re
 import time
 import logging
 import inspect
+import math
+from collections.abc import Mapping
 from queue import Empty, Queue
 from threading import Event, RLock, Thread, Timer
 from contextlib import contextmanager
@@ -154,6 +156,7 @@ from provider_selection import mentions_provider_choice, resolve_provider_choice
 from session_state import (
     AgentSessionState,
     apply_turn_result,
+    default_session_state,
     get_session_state,
     has_session_state,
     load_session_state,
@@ -167,17 +170,30 @@ from rag.retriever import (
     RagDisabledError,
     RagError,
     retrieve_plan_context,
+    AuthenticatedPlanSession,
+    authenticated_plan_context_from_row,
+    get_cached_authenticated_plan_session,
+    remember_authenticated_plan_session,
 )
 from rag.evidence import build_evidence
 from rag.models import RagResult
 from rag.router import classify_rag_need
+from db_metrics import (
+    bind_db_metrics,
+    db_metrics_snapshot,
+    instrument_supabase_client,
+    start_db_metrics,
+    stop_db_metrics,
+)
 
 # ---------------------------------------------------------------------------
 # Supabase client (for conversation_sessions persistence)
 # ---------------------------------------------------------------------------
-_supabase: Client = create_client(
-    os.environ["SUPABASE_URL"],
-    os.environ["SUPABASE_KEY"],
+_supabase: Client = instrument_supabase_client(
+    create_client(
+        os.environ["SUPABASE_URL"],
+        os.environ["SUPABASE_KEY"],
+    )
 )
 
 # ---------------------------------------------------------------------------
@@ -189,6 +205,10 @@ _auth_stage: dict[str, str] = {}
 # Last-four verification input is kept only in process memory until the birth
 # year arrives. It is never persisted or included in response metadata/logs.
 _pending_auth_ssn: dict[str, str] = {}
+# Fingerprints of the last state successfully written for each API session.
+# This is only an optimization hint.  A cold process still hydrates from
+# Supabase, so restart/recovery semantics remain database-backed.
+_persisted_state_fingerprints: dict[str, tuple[int, str]] = {}
 
 # ---------------------------------------------------------------------------
 # Structured-data priority for frontend card rendering.
@@ -329,6 +349,13 @@ class ClientLatencyRequest(BaseModel):
     input_mode: str = "typed"
 
 
+class ClientAudioTraceRequest(BaseModel):
+    session_id: str
+    turn_id: str
+    trace: dict[str, Any] = Field(default_factory=dict)
+    input_mode: str = "typed"
+
+
 class MessageResponse(BaseModel):
     reply_text: str
     structured_data: dict | None = None   # member_card or tool result + type tag
@@ -340,7 +367,7 @@ class MessageResponse(BaseModel):
     safety_flags: list[str] = Field(default_factory=list)
     rag_used: bool = False
     sources: list[dict[str, Any]] = Field(default_factory=list)
-    timing: dict[str, float] | None = None
+    timing: dict[str, Any] | None = None
 
 
 class TtsRequest(BaseModel):
@@ -362,6 +389,61 @@ class TtsResponse(BaseModel):
 # Helpers
 # ---------------------------------------------------------------------------
 
+def _state_fingerprint(state: AgentSessionState) -> str:
+    """Create a stable, non-sensitive comparison key for persisted state."""
+    return json.dumps(
+        state_to_dict(state),
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+
+
+def _remember_persisted_state(db_pk: int, state: AgentSessionState) -> None:
+    _persisted_state_fingerprints[state.session_id] = (
+        int(db_pk),
+        _state_fingerprint(state),
+    )
+
+
+def _remember_authenticated_plan_context(
+    session_id: str,
+    auth_result: Mapping[str, Any] | None,
+) -> None:
+    """Cache plan identity only from a successful server auth/profile result."""
+    if not isinstance(auth_result, Mapping) or not auth_result.get("authenticated"):
+        return
+    db_session_id = _db_session_pk.get(session_id)
+    if db_session_id is None:
+        return
+    try:
+        member_id = int(auth_result["member_id"])
+        context = authenticated_plan_context_from_row(
+            session_id=session_id,
+            db_session_id=int(db_session_id),
+            member_id=member_id,
+            plan_row=auth_result,
+        )
+    except (KeyError, TypeError, ValueError, RagError):
+        # Older auth deployments may not return migration-005 identity
+        # fields.  The RAG resolver will use its authoritative DB fallback.
+        return
+    remember_authenticated_plan_session(session_id, context)
+
+
+def _cached_authenticated_plan_context(
+    session_id: str,
+    ttl_ms: int,
+) -> AuthenticatedPlanSession | None:
+    """Read the server-side identity cache; never read identity from a request."""
+    return get_cached_authenticated_plan_session(
+        session_id,
+        db_session_id=_db_session_pk.get(session_id),
+        member_id=_session_member_id.get(session_id),
+        ttl_ms=ttl_ms,
+    )
+
+
 def _get_or_create_db_session(session_id: str) -> int:
     """
     Return the integer DB primary key for this session.
@@ -371,21 +453,58 @@ def _get_or_create_db_session(session_id: str) -> int:
         _tools_session_pk_map[session_id] = _db_session_pk[session_id]
         return _db_session_pk[session_id]
 
-    res = (
-        _supabase.table("conversation_sessions")
-        .insert({
-            "member_id":       None,
-            "authenticated":   False,
-            "auth_attempts":   0,
-            "transcript_json": [],
-        })
-        .execute()
-    )
-    pk = res.data[0]["session_id"]
+    initial_state = default_session_state(session_id)
+    insert_payload = {
+        # These values are server-owned.  No member_id/plan_id from the
+        # browser is accepted during session creation.
+        "member_id":       None,
+        "authenticated":   False,
+        "auth_attempts":   0,
+        "transcript_json": [],
+        "state_json":      state_to_dict(initial_state),
+    }
+    try:
+        # Supabase returns the inserted row here.  Hydrating from that result
+        # avoids the old INSERT -> SELECT state_json -> UPDATE default state
+        # sequence on every cold session.
+        res = (
+            _supabase.table("conversation_sessions")
+            .insert(insert_payload)
+            .select("session_id, state_json, authenticated, member_id")
+            .execute()
+        )
+    except Exception as exc:
+        # Deployments that have not applied migration_002 yet can still create
+        # a session.  Only fall back for a clearly missing state_json column;
+        # do not retry ambiguous network/database failures that may have
+        # already committed the INSERT.
+        error_text = str(exc).lower()
+        if "state_json" not in error_text and "schema cache" not in error_text:
+            raise
+        res = (
+            _supabase.table("conversation_sessions")
+            .insert({key: value for key, value in insert_payload.items() if key != "state_json"})
+            .execute()
+        )
+
+    if not res.data:
+        raise RuntimeError("Supabase did not return the created conversation session.")
+    row = res.data[0]
+    pk = row["session_id"]
     _db_session_pk[session_id] = pk
     # The fallback search_plan_knowledge tool uses the same server-side
     # mapping, never a plan_id supplied by the model or browser.
     _tools_session_pk_map[session_id] = pk
+    returned_state = row.get("state_json") if isinstance(row, dict) else None
+    state = load_session_state(
+        session_id,
+        persisted=(
+            returned_state
+            if isinstance(returned_state, dict) and returned_state
+            else state_to_dict(initial_state)
+        ),
+    )
+    _remember_persisted_state(pk, state)
     log.info("Created unauthenticated conversation_session pk=%d for session_id=%s", pk, session_id)
     return pk
 
@@ -424,6 +543,14 @@ def _read_persisted_state(db_pk: int) -> dict[str, Any] | None:
 
 def _persist_session_state(db_pk: int, state: AgentSessionState) -> None:
     """Persist safe workflow metadata without making state a hard DB dependency."""
+    fingerprint = _state_fingerprint(state)
+    previous = _persisted_state_fingerprints.get(state.session_id)
+    if (
+        previous == (int(db_pk), fingerprint)
+        and _db_session_pk.get(state.session_id) == int(db_pk)
+    ):
+        # Warm-session no-op: the exact state is already durable.
+        return
     try:
         _supabase.table("conversation_sessions").update(
             {
@@ -435,6 +562,8 @@ def _persist_session_state(db_pk: int, state: AgentSessionState) -> None:
     except Exception:
         # Keep current deployments functional until migration_002 is applied.
         log.debug("state_json persistence unavailable; using in-memory state")
+        return
+    _persisted_state_fingerprints[state.session_id] = (int(db_pk), fingerprint)
 
 
 def _ensure_session_state(session_id: str, db_pk: int) -> AgentSessionState:
@@ -442,11 +571,14 @@ def _ensure_session_state(session_id: str, db_pk: int) -> AgentSessionState:
     if has_session_state(session_id):
         state = get_session_state(session_id)
     else:
-        state = load_session_state(
-            session_id,
-            persisted=_read_persisted_state(db_pk),
-        )
-        _persist_session_state(db_pk, state)
+        persisted = _read_persisted_state(db_pk)
+        state = load_session_state(session_id, persisted=persisted)
+        if persisted is not None and persisted == state_to_dict(state):
+            _remember_persisted_state(db_pk, state)
+        else:
+            # Existing rows created before migration_002, or rows with an
+            # empty state_json, are initialized once and then cached.
+            _persist_session_state(db_pk, state)
 
     legacy_member_id = _session_member_id.get(session_id)
     if legacy_member_id is not None and (
@@ -586,6 +718,7 @@ def _fast_greeting_response(
             "tool_count": 0,
             "db_session_ms": 0.0,
             "db_ms": 0.0,
+            **db_metrics_snapshot(),
             "agent_turn_ms": 0.0,
             "routing_ms": elapsed_ms,
             "llm_ms": 0.0,
@@ -621,7 +754,9 @@ def _fast_greeting_response(
         tts_api_ms=0.0,
         total_backend_ms=elapsed_ms,
         fast_path="simple_greeting",
+        **db_metrics_snapshot(),
     )
+    db_timing = db_metrics_snapshot()
     return MessageResponse(
         reply_text=reply_text,
         turn_id=turn_id,
@@ -633,6 +768,7 @@ def _fast_greeting_response(
         timing={
             "db_session_ms": 0.0,
             "db_ms": 0.0,
+            **db_timing,
             "routing_ms": elapsed_ms,
             "agent_turn_ms": 0.0,
             "llm_ms": 0.0,
@@ -719,6 +855,7 @@ def _deterministic_auth_turn(
             _session_member_id[session_id] = int(result["member_id"])
         except (KeyError, TypeError, ValueError):
             pass
+        _remember_authenticated_plan_context(session_id, result)
         _auth_stage[session_id] = "complete"
         name = result.get("name") or "there"
         plan_name = result.get("plan_name") or "your plan"
@@ -1693,6 +1830,13 @@ def _run_direct_rag_turn(
                     )
                     if key in structured_facts
                 }
+                # The profile came from the server-bound authenticated member
+                # id.  Reuse its plan identity for the RAG resolver without
+                # trusting any request or model-supplied plan id.
+                _remember_authenticated_plan_context(
+                    session_id,
+                    {**profile, "authenticated": True},
+                )
                 tool_results.append(
                     {
                         "tool": "get_member_profile",
@@ -1757,6 +1901,7 @@ def _run_direct_rag_turn(
             query=query,
             supabase_client=_supabase,
             session_pk_resolver=lambda value: _db_session_pk.get(value),
+            authenticated_plan_resolver=_cached_authenticated_plan_context,
         )
         retrieval_status = "ok" if rag_result.chunks else "no_relevant_context"
         resolved_plan = rag_result.resolved_plan or resolved_plan
@@ -1805,6 +1950,28 @@ def _run_direct_rag_turn(
         log.exception("Direct RAG retrieval failed unexpectedly")
 
     total_rag_ms = round((time.perf_counter() - rag_started) * 1000.0, 2)
+    retrieval_timings = dict(rag_result.timings_ms) if rag_result else {}
+    rag_stage_timing = {
+        "plan_session_resolution_ms": float(
+            retrieval_timings.get("plan_session_resolution_ms", 0.0)
+        ),
+        "member_resolution_ms": float(
+            retrieval_timings.get("member_resolution_ms", 0.0)
+        ),
+        "plan_resolution_ms": float(
+            retrieval_timings.get("plan_resolution_ms", 0.0)
+        ),
+        "embedding_ms": float(retrieval_timings.get("embedding_ms", 0.0)),
+        "retrieval_ms": float(
+            retrieval_timings.get(
+                "retrieval_ms",
+                retrieval_timings.get("search_ms", 0.0),
+            )
+        ),
+        "postprocess_ms": float(retrieval_timings.get("postprocess_ms", 0.0)),
+        "RAG_total_ms": total_rag_ms,
+        "rag_ms": total_rag_ms,
+    }
     if rag_result is None or not rag_result.chunks:
         log_analytics_event(
             event_type="rag_retrieval",
@@ -1815,19 +1982,11 @@ def _run_direct_rag_turn(
                 "document_ids": [],
                 "chunk_ids": [],
                 "sections": [],
-                "embedding_ms": (
-                    rag_result.timings_ms.get("embedding_ms", 0.0)
-                    if rag_result
-                    else 0.0
-                ),
+                **rag_stage_timing,
                 "embedding_cache_hit": bool(
                     rag_result and rag_result.timings_ms.get("embedding_cache_hit", 0.0)
                 ),
-                "retrieval_ms": (
-                    rag_result.timings_ms.get("search_ms", 0.0)
-                    if rag_result
-                    else 0.0
-                ),
+                "LLM_TTFT": 0.0,
                 "total_rag_ms": total_rag_ms,
                 "result_count": 0,
                 "confidence": 0.0,
@@ -1842,7 +2001,14 @@ def _run_direct_rag_turn(
                 {
                     "llm_ms": 0.0,
                     "tool_ms": 0.0,
+                    "LLM_TTFT": 0.0,
                     "rag_ms": total_rag_ms,
+                    "RAG_total_ms": total_rag_ms,
+                    **{
+                        key: value
+                        for key, value in rag_stage_timing.items()
+                        if key not in {"rag_ms", "RAG_total_ms"}
+                    },
                 },
                 rag_result,
             )
@@ -1888,19 +2054,11 @@ def _run_direct_rag_turn(
                 else []
             ),
             "sections": rag_result.sections if rag_result else [],
-            "embedding_ms": (
-                rag_result.timings_ms.get("embedding_ms", 0.0)
-                if rag_result
-                else 0.0
-            ),
+            **rag_stage_timing,
             "embedding_cache_hit": bool(
                 rag_result and rag_result.timings_ms.get("embedding_cache_hit", 0.0)
             ),
-            "retrieval_ms": (
-                rag_result.timings_ms.get("search_ms", 0.0)
-                if rag_result
-                else 0.0
-            ),
+            "LLM_TTFT": float(generation_timing.get("ttft_ms", 0.0)),
             "total_rag_ms": total_rag_ms,
             "result_count": len(rag_result.chunks) if rag_result else 0,
             "confidence": rag_result.confidence if rag_result else 0.0,
@@ -1914,16 +2072,13 @@ def _run_direct_rag_turn(
         {
             **generation_timing,
             "rag_ms": total_rag_ms,
-            "embedding_ms": (
-                rag_result.timings_ms.get("embedding_ms", 0.0)
-                if rag_result
-                else 0.0
-            ),
-            "retrieval_ms": (
-                rag_result.timings_ms.get("search_ms", 0.0)
-                if rag_result
-                else 0.0
-            ),
+            "LLM_TTFT": float(generation_timing.get("ttft_ms", 0.0)),
+            **{
+                key: value
+                for key, value in rag_stage_timing.items()
+                if key not in {"rag_ms", "RAG_total_ms"}
+            },
+            "RAG_total_ms": total_rag_ms,
         },
         rag_result,
     )
@@ -2178,6 +2333,10 @@ def _run_agent_turn(
                                         _session_member_id[session_id] = int(result_data["member_id"])
                                     except (ValueError, TypeError):
                                         pass
+                                    _remember_authenticated_plan_context(
+                                        session_id,
+                                        result_data,
+                                    )
 
                             # Stage the first live slot when the member has
                             # explicitly asked for the earliest/first one.
@@ -2518,6 +2677,7 @@ def _stream_model_route_response(
     routing_ms: float,
     db_ms: float,
     rag_route: Any | None = None,
+    db_metrics: Any | None = None,
 ) -> StreamingResponse:
     """Create an SSE response whose worker forwards model chunks immediately."""
     rag_used = rag_route is not None
@@ -2746,6 +2906,7 @@ def _stream_model_route_response(
 
         def worker() -> None:
             nonlocal model_request_started_at
+            db_token = bind_db_metrics(db_metrics) if db_metrics is not None else None
             timezone_token = set_display_timezone(body.client_timezone)
             session_token = active_session_id.set(body.session_id)
             tools_token = current_turn_tools.set(worker_tools)
@@ -2770,6 +2931,8 @@ def _stream_model_route_response(
                 close_tts_input()
                 event_queue.put(("error", exc))
             finally:
+                if db_token is not None:
+                    stop_db_metrics(db_token)
                 active_session_id.reset(session_token)
                 current_turn_tools.reset(tools_token)
                 current_turn_id.reset(turn_token)
@@ -3036,26 +3199,31 @@ def _stream_model_route_response(
             tool_results,
             current_stage=routing_state.auth_stage or "awaiting_ssn",
         )
-        state = _sync_state_after_turn(
-            db_pk,
-            routing_state,
-            decision,
-            body.text,
-            tool_results,
-        )
-
-        # Keep a complete, normalized reply available for transcript and
-        # testing even though model_text_delta events were already delivered.
+        db_token = bind_db_metrics(db_metrics) if db_metrics is not None else None
         try:
-            _append_to_transcript(
+            state = _sync_state_after_turn(
                 db_pk,
+                routing_state,
+                decision,
                 body.text,
-                reply_text,
                 tool_results,
-                auth_stage=state.auth_stage,
             )
-        except Exception:
-            log.exception("Failed to persist streamed transcript")
+
+            # Keep a complete, normalized reply available for transcript and
+            # testing even though model_text_delta events were already delivered.
+            try:
+                _append_to_transcript(
+                    db_pk,
+                    body.text,
+                    reply_text,
+                    tool_results,
+                    auth_stage=state.auth_stage,
+                )
+            except Exception:
+                log.exception("Failed to persist streamed transcript")
+        finally:
+            if db_token is not None:
+                stop_db_metrics(db_token)
 
         model_start_offset_ms = (
             (model_request_started_at - request_started) * 1000.0
@@ -3145,7 +3313,17 @@ def _stream_model_route_response(
             ),
             **{
                 key: round(float(turn_timing[key]), 2)
-                for key in ("rag_ms", "embedding_ms", "retrieval_ms")
+                for key in (
+                    "rag_ms",
+                    "RAG_total_ms",
+                    "plan_session_resolution_ms",
+                    "member_resolution_ms",
+                    "plan_resolution_ms",
+                    "embedding_ms",
+                    "retrieval_ms",
+                    "postprocess_ms",
+                    "LLM_TTFT",
+                )
                 if key in turn_timing
             },
             **{
@@ -3166,9 +3344,20 @@ def _stream_model_route_response(
                 if key in tts_metrics
             },
         }
+        db_timing = (
+            db_metrics.snapshot()
+            if db_metrics is not None
+            else db_metrics_snapshot()
+        )
+        stream_timing.update(db_timing)
+        stream_timing["db_ms"] = db_timing["db_total_ms"]
         if "first_tts_text_sent_ms" in tts_metrics:
             stream_timing["phrase_sent_to_google_ms"] = tts_metrics[
                 "first_tts_text_sent_ms"
+            ]
+        if "google_tts_first_audio_ms" in tts_metrics:
+            stream_timing["first_TTS_audio_ms"] = tts_metrics[
+                "google_tts_first_audio_ms"
             ]
         metadata = {
             "turn_id": stream_turn_id,
@@ -3200,6 +3389,24 @@ def _stream_model_route_response(
             rag_used=rag_used,
             first_text_ms=first_text_ms,
             model_complete_ms=stream_timing["model_complete_ms"],
+            db_query_count=stream_timing["db_query_count"],
+            db_total_ms=stream_timing["db_total_ms"],
+            db_queries=stream_timing["db_queries"],
+            **{
+                key: stream_timing[key]
+                for key in (
+                    "plan_session_resolution_ms",
+                    "member_resolution_ms",
+                    "plan_resolution_ms",
+                    "embedding_ms",
+                    "retrieval_ms",
+                    "postprocess_ms",
+                    "RAG_total_ms",
+                    "LLM_TTFT",
+                    "first_TTS_audio_ms",
+                )
+                if key in stream_timing
+            },
         )
 
     return StreamingResponse(
@@ -3243,6 +3450,7 @@ def rag_debug(body: RagDebugRequest):
             query=body.query,
             supabase_client=_supabase,
             session_pk_resolver=lambda session_id: _db_session_pk.get(session_id),
+            authenticated_plan_resolver=_cached_authenticated_plan_context,
         )
     except RagAuthError as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
@@ -3276,6 +3484,56 @@ _CLIENT_LATENCY_METRICS = frozenset(
         "eos_to_first_audio_chunk_received_ms",
         "request_to_playback_start_ms",
         "eos_to_playback_start_ms",
+        "client_first_audio_startup_ms",
+        "server_audio_to_speaker_ms",
+        "network_first_audio_ms",
+        "decode_first_chunk_ms",
+        "buffer_wait_before_play_ms",
+        "audio_context_resume_ms",
+        "scheduling_wait_ms",
+    }
+)
+
+_AUDIO_TRACE_FIELDS = frozenset(
+    {
+        "trace_version",
+        "audio_start_buffer_ms",
+        "audio_transport",
+        "audio_mime_type",
+        "audio_context_state",
+        "t_server_first_audio_created",
+        "t_server_first_audio_created_ms",
+        "t_client_first_audio_chunk_received",
+        "t_client_first_audio_chunk_received_wall_ms",
+        "t_audio_chunk_decode_start",
+        "t_audio_chunk_decode_end",
+        "t_audio_buffer_append_start",
+        "t_audio_buffer_append_end",
+        "t_audio_buffer_enqueued",
+        "t_audio_context_resume_start",
+        "t_audio_context_resume_end",
+        "t_first_audio_scheduled",
+        "t_first_audio_scheduled_wall_ms",
+        "t_first_audio_playback_started",
+        "t_first_audio_playback_started_wall_ms",
+        "t_second_audio_chunk_received",
+        "t_stream_done",
+        "trace_generated_at_wall_ms",
+        "network_first_audio_ms",
+        "decode_first_chunk_ms",
+        "buffer_wait_before_play_ms",
+        "audio_context_resume_ms",
+        "client_audio_startup_ms",
+        "server_audio_to_speaker_ms",
+        "scheduling_wait_ms",
+        "audio_chunk_count",
+        "audio_bytes",
+        "audio_underrun_count",
+        "audio_underrun_total_ms",
+        "barge_in_to_audio_stop_ms",
+        "minimum_queue_depth_ms",
+        "average_queue_depth_ms",
+        "maximum_queue_depth_ms",
     }
 )
 
@@ -3293,6 +3551,31 @@ def client_latency(body: ClientLatencyRequest):
         duration_ms=body.duration_ms,
         input_mode=body.input_mode,
         source="browser",
+    )
+    return {"accepted": True}
+
+
+@app.post("/agent/analytics/audio-trace")
+def client_audio_trace(body: ClientAudioTraceRequest):
+    """Store browser playback stages without speech text or healthcare content."""
+    sanitized: dict[str, Any] = {}
+    for key, value in body.trace.items():
+        if key not in _AUDIO_TRACE_FIELDS:
+            continue
+        if value is None:
+            sanitized[key] = None
+        elif isinstance(value, bool):
+            continue
+        elif isinstance(value, (int, float)) and math.isfinite(float(value)):
+            sanitized[key] = round(float(value), 3)
+        elif isinstance(value, str) and key in {"audio_transport", "audio_mime_type", "audio_context_state"}:
+            sanitized[key] = value[:120]
+    log_latency_event(
+        "client_audio_trace",
+        session_id=body.session_id,
+        turn_id=body.turn_id,
+        input_mode=body.input_mode,
+        **sanitized,
     )
     return {"accepted": True}
 
@@ -3326,14 +3609,32 @@ def agent_analytics():
         "low_confidence_count": 0,
         "rag_failure_count": 0,
         "rag_total": latency_distribution([]),
+        "plan_session_resolution": latency_distribution([]),
+        "member_resolution": latency_distribution([]),
+        "plan_resolution": latency_distribution([]),
         "embedding": latency_distribution([]),
         "retrieval": latency_distribution([]),
+        "postprocess": latency_distribution([]),
+        "llm_ttft": latency_distribution([]),
+        "first_tts_audio": latency_distribution([]),
         "eos_to_first_text": latency_distribution([]),
         "eos_to_first_audio": latency_distribution([]),
         "request_to_first_audio_chunk_received": latency_distribution([]),
         "eos_to_first_audio_chunk_received": latency_distribution([]),
         "request_to_playback_start": latency_distribution([]),
         "eos_to_playback_start": latency_distribution([]),
+        "client_first_audio_startup": latency_distribution([]),
+        "server_audio_to_speaker": latency_distribution([]),
+        "network_first_audio": latency_distribution([]),
+        "decode_first_chunk": latency_distribution([]),
+        "buffer_wait_before_play": latency_distribution([]),
+        "audio_context_resume": latency_distribution([]),
+        "scheduling_wait": latency_distribution([]),
+        "audio_underrun_count": latency_distribution([]),
+        "audio_underrun_total_ms": latency_distribution([]),
+        "minimum_queue_depth": latency_distribution([]),
+        "average_queue_depth": latency_distribution([]),
+        "maximum_queue_depth": latency_distribution([]),
     }
     if not os.path.exists(ANALYTICS_LOG_PATH):
         return {
@@ -3348,8 +3649,14 @@ def agent_analytics():
     turns = []
     tools = []
     rag_total_values: list[float] = []
+    plan_session_resolution_values: list[float] = []
+    member_resolution_values: list[float] = []
+    plan_resolution_values: list[float] = []
     embedding_values: list[float] = []
     retrieval_values: list[float] = []
+    postprocess_values: list[float] = []
+    llm_ttft_values: list[float] = []
+    first_tts_audio_values: list[float] = []
     cache_observations: list[bool] = []
     eos_to_first_text_values: list[float] = []
     eos_to_first_audio_values: list[float] = []
@@ -3357,6 +3664,18 @@ def agent_analytics():
     eos_to_first_audio_chunk_received_values: list[float] = []
     request_to_playback_start_values: list[float] = []
     eos_to_playback_start_values: list[float] = []
+    client_first_audio_startup_values: list[float] = []
+    server_audio_to_speaker_values: list[float] = []
+    network_first_audio_values: list[float] = []
+    decode_first_chunk_values: list[float] = []
+    buffer_wait_before_play_values: list[float] = []
+    audio_context_resume_values: list[float] = []
+    scheduling_wait_values: list[float] = []
+    audio_underrun_count_values: list[float] = []
+    audio_underrun_total_ms_values: list[float] = []
+    minimum_queue_depth_values: list[float] = []
+    average_queue_depth_values: list[float] = []
+    maximum_queue_depth_values: list[float] = []
     low_confidence_count = 0
     rag_failure_count = 0
     
@@ -3376,8 +3695,13 @@ def agent_analytics():
                     elif event_type == "rag_retrieval":
                         for target, key in (
                             (rag_total_values, "total_rag_ms"),
+                            (plan_session_resolution_values, "plan_session_resolution_ms"),
+                            (member_resolution_values, "member_resolution_ms"),
+                            (plan_resolution_values, "plan_resolution_ms"),
                             (embedding_values, "embedding_ms"),
                             (retrieval_values, "retrieval_ms"),
+                            (postprocess_values, "postprocess_ms"),
+                            (llm_ttft_values, "LLM_TTFT"),
                         ):
                             try:
                                 value = float(record.get(key))
@@ -3392,6 +3716,13 @@ def agent_analytics():
                             low_confidence_count += 1
                         if record.get("status") in {"unavailable", "error"}:
                             rag_failure_count += 1
+                    elif event_type == "response_complete":
+                        try:
+                            first_tts_audio = float(record.get("first_TTS_audio_ms"))
+                        except (TypeError, ValueError):
+                            first_tts_audio = None
+                        if first_tts_audio is not None and first_tts_audio >= 0:
+                            first_tts_audio_values.append(first_tts_audio)
                     elif event_type == "embedding_end":
                         if "cache_hit" in record:
                             cache_observations.append(bool(record.get("cache_hit")))
@@ -3415,6 +3746,41 @@ def agent_analytics():
                             request_to_playback_start_values.append(duration)
                         elif metric == "eos_to_playback_start_ms":
                             eos_to_playback_start_values.append(duration)
+                        elif metric == "client_first_audio_startup_ms":
+                            client_first_audio_startup_values.append(duration)
+                        elif metric == "server_audio_to_speaker_ms":
+                            server_audio_to_speaker_values.append(duration)
+                        elif metric == "network_first_audio_ms":
+                            network_first_audio_values.append(duration)
+                        elif metric == "decode_first_chunk_ms":
+                            decode_first_chunk_values.append(duration)
+                        elif metric == "buffer_wait_before_play_ms":
+                            buffer_wait_before_play_values.append(duration)
+                        elif metric == "audio_context_resume_ms":
+                            audio_context_resume_values.append(duration)
+                        elif metric == "scheduling_wait_ms":
+                            scheduling_wait_values.append(duration)
+                    elif event_type == "client_audio_trace":
+                        for target, key in (
+                            (client_first_audio_startup_values, "client_audio_startup_ms"),
+                            (server_audio_to_speaker_values, "server_audio_to_speaker_ms"),
+                            (network_first_audio_values, "network_first_audio_ms"),
+                            (decode_first_chunk_values, "decode_first_chunk_ms"),
+                            (buffer_wait_before_play_values, "buffer_wait_before_play_ms"),
+                            (audio_context_resume_values, "audio_context_resume_ms"),
+                            (scheduling_wait_values, "scheduling_wait_ms"),
+                            (audio_underrun_count_values, "audio_underrun_count"),
+                            (audio_underrun_total_ms_values, "audio_underrun_total_ms"),
+                            (minimum_queue_depth_values, "minimum_queue_depth_ms"),
+                            (average_queue_depth_values, "average_queue_depth_ms"),
+                            (maximum_queue_depth_values, "maximum_queue_depth_ms"),
+                        ):
+                            try:
+                                value = float(record.get(key))
+                            except (TypeError, ValueError):
+                                continue
+                            if value >= 0:
+                                target.append(value)
                 except json.JSONDecodeError:
                     continue
     except Exception as exc:
@@ -3448,8 +3814,16 @@ def agent_analytics():
         "low_confidence_count": low_confidence_count,
         "rag_failure_count": rag_failure_count,
         "rag_total": latency_distribution(rag_total_values),
+        "plan_session_resolution": latency_distribution(
+            plan_session_resolution_values
+        ),
+        "member_resolution": latency_distribution(member_resolution_values),
+        "plan_resolution": latency_distribution(plan_resolution_values),
         "embedding": latency_distribution(embedding_values),
         "retrieval": latency_distribution(retrieval_values),
+        "postprocess": latency_distribution(postprocess_values),
+        "llm_ttft": latency_distribution(llm_ttft_values),
+        "first_tts_audio": latency_distribution(first_tts_audio_values),
         "eos_to_first_text": latency_distribution(eos_to_first_text_values),
         "eos_to_first_audio": latency_distribution(eos_to_first_audio_values),
         "request_to_first_audio_chunk_received": latency_distribution(
@@ -3462,6 +3836,18 @@ def agent_analytics():
             request_to_playback_start_values
         ),
         "eos_to_playback_start": latency_distribution(eos_to_playback_start_values),
+        "client_first_audio_startup": latency_distribution(client_first_audio_startup_values),
+        "server_audio_to_speaker": latency_distribution(server_audio_to_speaker_values),
+        "network_first_audio": latency_distribution(network_first_audio_values),
+        "decode_first_chunk": latency_distribution(decode_first_chunk_values),
+        "buffer_wait_before_play": latency_distribution(buffer_wait_before_play_values),
+        "audio_context_resume": latency_distribution(audio_context_resume_values),
+        "scheduling_wait": latency_distribution(scheduling_wait_values),
+        "audio_underrun_count": latency_distribution(audio_underrun_count_values),
+        "audio_underrun_total_ms": latency_distribution(audio_underrun_total_ms_values),
+        "minimum_queue_depth": latency_distribution(minimum_queue_depth_values),
+        "average_queue_depth": latency_distribution(average_queue_depth_values),
+        "maximum_queue_depth": latency_distribution(maximum_queue_depth_values),
     }
 
     return {
@@ -3567,6 +3953,7 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
         raise HTTPException(status_code=422, detail="text must not be empty")
 
     request_started = time.perf_counter()
+    db_metrics_token, _db_metrics = start_db_metrics()
     emergency = detect_emergency(body.text)
     t_timezone_token = set_display_timezone(body.client_timezone)
     t_sess_token  = active_session_id.set(body.session_id)
@@ -3623,7 +4010,12 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
                     "pending_booking_confirmed": False,
                 },
                 safety_flags=["emergency_detected"],
-                timing={"total_duration_ms": emergency_duration_ms},
+                timing={
+                    "db_session_ms": 0.0,
+                    "db_ms": 0.0,
+                    **db_metrics_snapshot(),
+                    "total_duration_ms": emergency_duration_ms,
+                },
             )
 
         # Pure greetings do not require a session lookup, an LLM, or a
@@ -4146,7 +4538,7 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
         )
 
         total_duration_ms = (time.perf_counter() - t_start) * 1000.0
-        response_timing: dict[str, float] = {
+        response_timing: dict[str, Any] = {
             "db_session_ms": round(db_session_ms, 2),
             "db_ms": round(db_session_ms, 2),
             "routing_ms": routing_ms,
@@ -4161,7 +4553,21 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
             "total_duration_ms": round(total_duration_ms, 2),
             "total_backend_ms": round(total_duration_ms, 2),
         }
-        for timing_key in ("rag_ms", "embedding_ms", "retrieval_ms"):
+        db_timing = db_metrics_snapshot()
+        response_timing.update(db_timing)
+        response_timing["db_ms"] = db_timing["db_total_ms"]
+        for timing_key in (
+            "rag_ms",
+            "RAG_total_ms",
+            "plan_session_resolution_ms",
+            "member_resolution_ms",
+            "plan_resolution_ms",
+            "embedding_ms",
+            "retrieval_ms",
+            "postprocess_ms",
+            "LLM_TTFT",
+            "first_TTS_audio_ms",
+        ):
             if timing_key in turn_timing:
                 response_timing[timing_key] = round(
                     float(turn_timing[timing_key]), 2
@@ -4200,7 +4606,8 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
                 "tools_called": [t["tool"] for t in tool_results],
                 "tool_count": len(tool_results),
                 "db_session_ms": round(db_session_ms, 2),
-                "db_ms": round(db_session_ms, 2),
+                "db_ms": db_timing["db_total_ms"],
+                **db_timing,
                 "agent_turn_ms": round(agent_turn_ms, 2),
                 "routing_ms": routing_ms,
                 "llm_ms":        turn_timing["llm_ms"],
@@ -4268,10 +4675,27 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
             tts_api_ms=tts_api_ms,
             tts_cache_hit=tts_cache_hit,
             tts_external_api_calls=tts_external_api_calls,
+            **db_timing,
+            **{
+                key: response_timing[key]
+                for key in (
+                    "plan_session_resolution_ms",
+                    "member_resolution_ms",
+                    "plan_resolution_ms",
+                    "embedding_ms",
+                    "retrieval_ms",
+                    "postprocess_ms",
+                    "RAG_total_ms",
+                    "LLM_TTFT",
+                    "first_TTS_audio_ms",
+                )
+                if key in response_timing
+            },
         )
 
         return MessageResponse(**response_kwargs)
     finally:
+        stop_db_metrics(db_metrics_token)
         reset_display_timezone(t_timezone_token)
         active_session_id.reset(t_sess_token)
         current_turn_tools.reset(t_tools_token)
@@ -4288,6 +4712,7 @@ def agent_stream(body: MessageRequest):
         raise HTTPException(status_code=422, detail="text must not be empty")
 
     request_started = time.perf_counter()
+    db_metrics_token, _db_metrics = start_db_metrics()
     emergency = detect_emergency(body.text)
     t_timezone_token = set_display_timezone(body.client_timezone)
 
@@ -4351,6 +4776,7 @@ def agent_stream(body: MessageRequest):
                 "routing_ms": 0.0,
                 "ttft_ms": 0.0,
                 "first_text_ms": first_text_ms,
+                **db_metrics_snapshot(),
             }
         elif is_simple_greeting(body.text):
             fast_response = _fast_greeting_response(
@@ -4364,6 +4790,7 @@ def agent_stream(body: MessageRequest):
             first_text_ms = float(fast_response.timing.get("first_text_ms", 0.0))
             stream_turn_timing = dict(fast_response.timing)
             routing_ms = float(fast_response.timing.get("routing_ms", 0.0))
+            db_timing = db_metrics_snapshot()
             metadata = {
                 "turn_id": stream_turn_id,
                 "intent": fast_response.intent,
@@ -4375,6 +4802,7 @@ def agent_stream(body: MessageRequest):
                 "sources": [],
                 "timing": {
                     "db_ms": 0.0,
+                    **db_timing,
                     "routing_ms": routing_ms,
                     "llm_ms": 0.0,
                     "tool_ms": 0.0,
@@ -4664,6 +5092,7 @@ def agent_stream(body: MessageRequest):
                     routing_ms=routing_ms,
                     db_ms=db_ms,
                     rag_route=rag_route,
+                    db_metrics=_db_metrics,
                 )
             elif direct_handoff:
                 reply_text = (
@@ -4719,6 +5148,7 @@ def agent_stream(body: MessageRequest):
                         procedure_code=procedure_code,
                         routing_ms=routing_ms,
                         db_ms=db_ms,
+                        db_metrics=_db_metrics,
                     )
                 # _run_agent_turn returns (reply, tools, timing); the timing
                 # value was previously omitted here and caused tuple-unpack
@@ -4819,14 +5249,26 @@ def agent_stream(body: MessageRequest):
                     "routing_ms": routing_ms,
                     "ttft_ms": round(float(stream_turn_timing.get("ttft_ms", 0.0)), 2),
                     "first_text_ms": first_text_ms,
-                    **{
-                        key: round(float(stream_turn_timing[key]), 2)
-                        for key in ("rag_ms", "embedding_ms", "retrieval_ms")
+                    **db_metrics_snapshot(),
+            **{
+                key: round(float(stream_turn_timing[key]), 2)
+                        for key in (
+                            "rag_ms",
+                            "RAG_total_ms",
+                            "plan_session_resolution_ms",
+                            "member_resolution_ms",
+                            "plan_resolution_ms",
+                            "embedding_ms",
+                            "retrieval_ms",
+                            "postprocess_ms",
+                            "LLM_TTFT",
+                        )
                         if key in stream_turn_timing
                     },
                 },
             }
     finally:
+        stop_db_metrics(db_metrics_token)
         reset_display_timezone(t_timezone_token)
         active_session_id.reset(t_sess_token)
         current_turn_tools.reset(t_tools_token)
@@ -4992,6 +5434,10 @@ def agent_stream(body: MessageRequest):
             if "first_tts_text_sent_ms" in tts_metrics:
                 timing["phrase_sent_to_google_ms"] = tts_metrics[
                     "first_tts_text_sent_ms"
+                ]
+            if "google_tts_first_audio_ms" in tts_metrics:
+                timing["first_TTS_audio_ms"] = tts_metrics[
+                    "google_tts_first_audio_ms"
                 ]
             metadata["timing"] = timing
             yield _sse_event({"type": "metadata", **metadata})

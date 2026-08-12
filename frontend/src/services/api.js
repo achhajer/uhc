@@ -200,6 +200,28 @@ export function reportClientLatency(
   }).catch(() => {});
 }
 
+export function reportAudioTrace(sessionId, turnId, trace, inputMode = 'typed') {
+  if (!turnId || !trace || typeof trace !== 'object') return;
+  const payload = JSON.stringify({
+    session_id: sessionId,
+    turn_id: turnId,
+    input_mode: inputMode,
+    trace,
+  });
+  const endpoint = `${BACKEND_URL}/agent/analytics/audio-trace`;
+  const blob = new Blob([payload], { type: 'application/json' });
+
+  if (typeof navigator !== 'undefined' && navigator.sendBeacon?.(endpoint, blob)) {
+    return;
+  }
+  void fetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: payload,
+    keepalive: true,
+  }).catch(() => {});
+}
+
 export function selectProvider(sessionId, providerId) {
   return request('/agent/action/select-provider', {
     method: 'POST',

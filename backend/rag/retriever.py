@@ -102,6 +102,105 @@ class AuthenticatedPlanSession:
     plan: PlanRecord
 
 
+_IDENTITY_CACHE_MAX = 1024
+_authenticated_plan_cache: OrderedDict[
+    str, tuple[float, AuthenticatedPlanSession]
+] = OrderedDict()
+_authenticated_plan_cache_lock = threading.RLock()
+
+
+def clear_authenticated_plan_cache_for_tests() -> None:
+    """Clear the process-local authenticated identity cache for tests."""
+    with _authenticated_plan_cache_lock:
+        _authenticated_plan_cache.clear()
+
+
+def _validate_active_plan(
+    context: AuthenticatedPlanSession,
+    today_fn: Callable[[], date] = date.today,
+) -> None:
+    """Fail closed if the cached/returned plan is not active today."""
+    today = today_fn()
+    effective_date = _parse_iso_date(context.plan.effective_date)
+    termination_date = _parse_iso_date(context.plan.termination_date)
+    if (
+        not context.plan.is_active
+        or (effective_date is not None and effective_date > today)
+        or (termination_date is not None and termination_date < today)
+    ):
+        raise RagAuthError("The authenticated member does not have an active plan.")
+
+
+def remember_authenticated_plan_session(
+    session_id: str,
+    context: AuthenticatedPlanSession,
+) -> None:
+    """Cache only a context built from server-authoritative DB/auth data."""
+    if not isinstance(session_id, str) or not session_id.strip():
+        return
+    try:
+        _validate_active_plan(context)
+    except RagAuthError:
+        # Do not cache inactive or future plans.  The caller will fail closed
+        # when it attempts to use the authenticated context.
+        with _authenticated_plan_cache_lock:
+            _authenticated_plan_cache.pop(session_id, None)
+        return
+    with _authenticated_plan_cache_lock:
+        _authenticated_plan_cache.pop(session_id, None)
+        _authenticated_plan_cache[session_id] = (time.monotonic(), context)
+        while len(_authenticated_plan_cache) > _IDENTITY_CACHE_MAX:
+            _authenticated_plan_cache.popitem(last=False)
+
+
+def authenticated_plan_context_from_row(
+    *,
+    session_id: str,
+    db_session_id: int,
+    member_id: int,
+    plan_row: Mapping[str, Any],
+) -> AuthenticatedPlanSession:
+    """Build a cacheable identity context from authoritative DB rows."""
+    try:
+        plan = PlanRecord.from_row(dict(plan_row))
+    except (TypeError, ValueError) as exc:
+        raise RagStorageError("The member plan has incomplete identity fields.") from exc
+    context = AuthenticatedPlanSession(
+        db_session_id=int(db_session_id),
+        member_id=int(member_id),
+        plan=plan,
+    )
+    _validate_active_plan(context)
+    return context
+
+
+def get_cached_authenticated_plan_session(
+    session_id: str,
+    *,
+    db_session_id: int | None = None,
+    member_id: int | None = None,
+    ttl_ms: int = 300_000,
+) -> AuthenticatedPlanSession | None:
+    """Return a fresh, server-cached identity matching the live session map."""
+    with _authenticated_plan_cache_lock:
+        cached = _authenticated_plan_cache.get(session_id)
+        if cached is None:
+            return None
+        cached_at, context = cached
+        if ttl_ms < 1 or (time.monotonic() - cached_at) * 1000.0 > ttl_ms:
+            _authenticated_plan_cache.pop(session_id, None)
+            return None
+        if db_session_id is not None and context.db_session_id != int(db_session_id):
+            _authenticated_plan_cache.pop(session_id, None)
+            return None
+        if member_id is not None and context.member_id != int(member_id):
+            _authenticated_plan_cache.pop(session_id, None)
+            return None
+        _authenticated_plan_cache.move_to_end(session_id)
+    _validate_active_plan(context)
+    return context
+
+
 def _rows(response: Any) -> list[dict[str, Any]]:
     data = getattr(response, "data", None)
     if data is None and isinstance(response, Mapping):
@@ -218,11 +317,18 @@ class SupabaseSessionResolver:
         client: Any,
         *,
         session_pk_resolver: Callable[[str], int | None] | None = None,
+        authenticated_plan_resolver: Callable[
+            [str, int], AuthenticatedPlanSession | None
+        ] | None = None,
+        identity_cache_ttl_ms: int = 300_000,
         today_fn: Callable[[], date] = date.today,
     ):
         self.client = client
         self.session_pk_resolver = session_pk_resolver
+        self.authenticated_plan_resolver = authenticated_plan_resolver
+        self.identity_cache_ttl_ms = identity_cache_ttl_ms
         self.today_fn = today_fn
+        self.last_timings_ms: dict[str, float] = {}
 
     def _database_session_id(self, session_id: str) -> int:
         if not isinstance(session_id, str) or not session_id.strip():
@@ -249,50 +355,72 @@ class SupabaseSessionResolver:
             return int(session_id)
         raise RagAuthError("Session not found or not authenticated.")
 
-    def resolve(self, session_id: str) -> AuthenticatedPlanSession:
-        db_session_id = self._database_session_id(session_id)
-        try:
-            session_response = (
-                self.client.table("conversation_sessions")
-                .select("session_id, member_id, authenticated")
-                .eq("session_id", db_session_id)
-                .execute()
-            )
-        except Exception as exc:
-            raise RagStorageError(
-                "Could not read the authenticated conversation session."
-            ) from exc
+    @staticmethod
+    def _related_row(value: Any) -> dict[str, Any] | None:
+        if isinstance(value, Mapping):
+            return dict(value)
+        if isinstance(value, list):
+            for row in value:
+                if isinstance(row, Mapping):
+                    return dict(row)
+        return None
 
-        session_rows = _rows(session_response)
-        if not session_rows:
-            raise RagAuthError("Session not found or not authenticated.")
-        session_row = session_rows[0]
-        if not _is_true(session_row.get("authenticated")):
-            raise RagAuthError("Session not found or not authenticated.")
+    @staticmethod
+    def _is_join_compatibility_error(exc: Exception) -> bool:
+        message = str(exc).lower()
+        return any(
+            marker in message
+            for marker in (
+                "relationship",
+                "schema cache",
+                "could not find",
+                "members(",
+                "plans(",
+            )
+        )
+
+    def _execute(self, query: Any, metric: str) -> Any:
+        started = time.perf_counter()
         try:
-            member_id = int(session_row["member_id"])
-        except (KeyError, TypeError, ValueError) as exc:
+            return query.execute()
+        finally:
+            self.last_timings_ms[metric] = round(
+                (time.perf_counter() - started) * 1000.0,
+                2,
+            )
+
+    def _resolve_legacy(
+        self,
+        *,
+        db_session_id: int,
+        session_row: Mapping[str, Any],
+    ) -> AuthenticatedPlanSession:
+        """Compatibility path for deployments without PostgREST relations."""
+        member_id = session_row.get("member_id")
+        try:
+            member_id = int(member_id)
+        except (TypeError, ValueError) as exc:
             raise RagAuthError("Session is authenticated without a member.") from exc
 
         try:
-            member_response = (
+            member_response = self._execute(
                 self.client.table("members")
                 .select("member_id, plan_id")
-                .eq("member_id", member_id)
-                .execute()
+                .eq("member_id", member_id),
+                "member_resolution_ms",
             )
             member_rows = _rows(member_response)
             if not member_rows:
                 raise RagAuthError("The authenticated member was not found.")
             plan_id = int(member_rows[0]["plan_id"])
-            plan_response = (
+            plan_response = self._execute(
                 self.client.table("plans")
                 .select(
                     "plan_id, plan_code, plan_name, plan_year, effective_date, "
                     "termination_date, is_active"
                 )
-                .eq("plan_id", plan_id)
-                .execute()
+                .eq("plan_id", plan_id),
+                "plan_resolution_ms",
             )
         except RagAuthError:
             raise
@@ -305,26 +433,129 @@ class SupabaseSessionResolver:
         plan_rows = _rows(plan_response)
         if not plan_rows:
             raise RagAuthError("The authenticated member's plan was not found.")
-        try:
-            plan = PlanRecord.from_row(plan_rows[0])
-        except (TypeError, ValueError) as exc:
-            raise RagStorageError("The member plan has incomplete identity fields.") from exc
-
-        today = self.today_fn()
-        effective_date = _parse_iso_date(plan.effective_date)
-        termination_date = _parse_iso_date(plan.termination_date)
-        if (
-            not plan.is_active
-            or (effective_date is not None and effective_date > today)
-            or (termination_date is not None and termination_date < today)
-        ):
-            raise RagAuthError("The authenticated member does not have an active plan.")
-
-        return AuthenticatedPlanSession(
+        context = authenticated_plan_context_from_row(
+            session_id="",
             db_session_id=db_session_id,
             member_id=member_id,
-            plan=plan,
+            plan_row=plan_rows[0],
         )
+        _validate_active_plan(context, self.today_fn)
+        return context
+
+    def resolve(self, session_id: str) -> AuthenticatedPlanSession:
+        resolution_started = time.perf_counter()
+        self.last_timings_ms = {
+            "member_resolution_ms": 0.0,
+            "plan_resolution_ms": 0.0,
+            "resolution_query_count": 0.0,
+            "identity_cache_hit": 0.0,
+        }
+        db_session_id = self._database_session_id(session_id)
+
+        if self.authenticated_plan_resolver is not None:
+            try:
+                cached = self.authenticated_plan_resolver(
+                    session_id,
+                    self.identity_cache_ttl_ms,
+                )
+            except RagAuthError:
+                raise
+            except Exception as exc:
+                raise RagAuthError("The authenticated session could not be resolved.") from exc
+            if cached is not None:
+                if cached.db_session_id != db_session_id:
+                    raise RagAuthError("The authenticated session could not be resolved.")
+                self.last_timings_ms["identity_cache_hit"] = 1.0
+                self.last_timings_ms["resolution_query_count"] = 0.0
+                self.last_timings_ms["plan_session_resolution_ms"] = round(
+                    (time.perf_counter() - resolution_started) * 1000.0,
+                    2,
+                )
+                _validate_active_plan(cached, self.today_fn)
+                return cached
+
+        # A relationship-aware select collapses session, member, and plan
+        # resolution into one authoritative PostgREST request.  The selected
+        # plan remains validated below and the RPC still receives only this
+        # server-derived plan_id.
+        joined_session_query = (
+            self.client.table("conversation_sessions")
+            .select(
+                "session_id, member_id, authenticated, "
+                "members(member_id, plan_id, plans("
+                "plan_id, plan_code, plan_name, plan_year, effective_date, "
+                "termination_date, is_active))"
+            )
+            .eq("session_id", db_session_id)
+        )
+        try:
+            session_response = self._execute(
+                joined_session_query,
+                "session_resolution_ms",
+            )
+        except Exception as exc:
+            if not self._is_join_compatibility_error(exc):
+                raise RagStorageError(
+                    "Could not read the authenticated conversation session."
+                ) from exc
+            # Older deployments may not expose the FK relation in PostgREST's
+            # schema cache.  Keep the safe three-query fallback available.
+            try:
+                session_response = self._execute(
+                    self.client.table("conversation_sessions")
+                    .select("session_id, member_id, authenticated")
+                    .eq("session_id", db_session_id),
+                    "session_resolution_ms",
+                )
+            except Exception as fallback_exc:
+                raise RagStorageError(
+                    "Could not read the authenticated conversation session."
+                ) from fallback_exc
+
+        session_rows = _rows(session_response)
+        if not session_rows:
+            raise RagAuthError("Session not found or not authenticated.")
+        session_row = session_rows[0]
+        if not _is_true(session_row.get("authenticated")):
+            raise RagAuthError("Session not found or not authenticated.")
+        related_member = self._related_row(session_row.get("members"))
+        related_plan = (
+            self._related_row(related_member.get("plans"))
+            if related_member is not None
+            else None
+        )
+        if related_member is not None and related_plan is not None:
+            try:
+                member_id = int(session_row["member_id"])
+                member_plan_id = int(related_member["plan_id"])
+                context = authenticated_plan_context_from_row(
+                    session_id=session_id,
+                    db_session_id=db_session_id,
+                    member_id=member_id,
+                    plan_row=related_plan,
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                raise RagAuthError("The authenticated session identity is invalid.") from exc
+            if context.plan.plan_id != member_plan_id:
+                raise PlanIsolationError(
+                    "The authenticated member and plan relationship is inconsistent."
+                )
+            _validate_active_plan(context, self.today_fn)
+            self.last_timings_ms["resolution_query_count"] = 1.0
+        else:
+            context = self._resolve_legacy(
+                db_session_id=db_session_id,
+                session_row=session_row,
+            )
+            self.last_timings_ms["resolution_query_count"] = 3.0
+
+        self.last_timings_ms["plan_session_resolution_ms"] = round(
+            (time.perf_counter() - resolution_started) * 1000.0,
+            2,
+        )
+        if self.authenticated_plan_resolver is not None:
+            remember_authenticated_plan_session(session_id, context)
+        return context
 
 
 class SupabaseHybridSearch:
@@ -441,12 +672,17 @@ class PlanScopedRetriever:
         embedding_provider: EmbeddingProvider,
         config: RagConfig | None = None,
         session_pk_resolver: Callable[[str], int | None] | None = None,
+        authenticated_plan_resolver: Callable[
+            [str, int], AuthenticatedPlanSession | None
+        ] | None = None,
         today_fn: Callable[[], date] = date.today,
     ):
         self.config = config or RagConfig.from_env()
         self.session_resolver = SupabaseSessionResolver(
             client,
             session_pk_resolver=session_pk_resolver,
+            authenticated_plan_resolver=authenticated_plan_resolver,
+            identity_cache_ttl_ms=self.config.identity_cache_ttl_ms,
             today_fn=today_fn,
         )
         self.embedding_provider = embedding_provider
@@ -647,6 +883,12 @@ class PlanScopedRetriever:
         resolved_started = time.perf_counter()
         resolved = self.session_resolver.resolve(session_id)
         resolved_ms = (time.perf_counter() - resolved_started) * 1000.0
+        resolution_timings = dict(self.session_resolver.last_timings_ms)
+        resolution_timings.setdefault("plan_session_resolution_ms", resolved_ms)
+        resolution_timings.setdefault("member_resolution_ms", 0.0)
+        resolution_timings.setdefault("plan_resolution_ms", 0.0)
+        resolution_timings.setdefault("resolution_query_count", 0.0)
+        resolution_timings.setdefault("identity_cache_hit", 0.0)
 
         embedding_started = time.perf_counter()
         cache_key = (
@@ -751,6 +993,7 @@ class PlanScopedRetriever:
             confidence = 0.0
         postprocess_ms = (time.perf_counter() - postprocess_started) * 1000.0
         total_ms = (time.perf_counter() - started) * 1000.0
+        rag_total_ms = round(total_ms, 2)
 
         return RagResult(
             session_id=session_id,
@@ -763,11 +1006,31 @@ class PlanScopedRetriever:
             candidate_count=candidate_count,
             timings_ms={
                 "resolve_ms": round(resolved_ms, 2),
+                "plan_session_resolution_ms": round(
+                    float(resolution_timings["plan_session_resolution_ms"]),
+                    2,
+                ),
+                "member_resolution_ms": round(
+                    float(resolution_timings["member_resolution_ms"]),
+                    2,
+                ),
+                "plan_resolution_ms": round(
+                    float(resolution_timings["plan_resolution_ms"]),
+                    2,
+                ),
+                "resolution_query_count": float(
+                    resolution_timings["resolution_query_count"]
+                ),
+                "identity_cache_hit": float(
+                    resolution_timings["identity_cache_hit"]
+                ),
                 "embedding_ms": round(embedding_ms, 2),
                 "embedding_cache_hit": 1.0 if embedding_cache_hit else 0.0,
                 "search_ms": round(search_ms, 2),
+                "retrieval_ms": round(search_ms, 2),
                 "postprocess_ms": round(postprocess_ms, 2),
-                "total_ms": round(total_ms, 2),
+                "total_ms": rag_total_ms,
+                "RAG_total_ms": rag_total_ms,
                 "budget_ms": float(self.config.total_budget_ms),
             },
         )
@@ -782,6 +1045,9 @@ def retrieve_plan_context(
     embedding_provider: EmbeddingProvider | None = None,
     config: RagConfig | None = None,
     session_pk_resolver: Callable[[str], int | None] | None = None,
+    authenticated_plan_resolver: Callable[
+        [str, int], AuthenticatedPlanSession | None
+    ] | None = None,
     retriever: PlanScopedRetriever | None = None,
 ) -> RagResult:
     """Retrieve plan context using only the authenticated session identity."""
@@ -814,11 +1080,16 @@ def retrieve_plan_context(
         embedding_provider=provider,
         config=runtime_config,
         session_pk_resolver=session_pk_resolver,
+        authenticated_plan_resolver=authenticated_plan_resolver,
     ).retrieve(session_id=session_id, query=query, top_k=top_k)
 
 
 __all__ = [
     "AuthenticatedPlanSession",
+    "authenticated_plan_context_from_row",
+    "clear_authenticated_plan_cache_for_tests",
+    "get_cached_authenticated_plan_session",
+    "remember_authenticated_plan_session",
     "PlanIsolationError",
     "PlanScopedRetriever",
     "RagAuthError",

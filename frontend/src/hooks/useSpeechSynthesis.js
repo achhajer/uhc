@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { synthesizeSpeech } from '../services/api';
+import {
+  createAudioTrace,
+  deriveAudioTrace,
+  getAudioStartBufferMs,
+  monotonicNow,
+} from '../services/audioTelemetry';
 
 // These limits apply to the client-side queue, not to the Google response.
 // When the high-water mark is reached, streamMessage awaits capacity so the
@@ -17,6 +23,20 @@ function decodeBase64(base64) {
     bytes[index] = binary.charCodeAt(index);
   }
   return bytes;
+}
+
+function supportedMimeType(mimeType) {
+  if (
+    typeof window === 'undefined'
+    || typeof window.MediaSource !== 'function'
+    || typeof window.MediaSource.isTypeSupported !== 'function'
+  ) return null;
+  const candidates = [
+    mimeType,
+    mimeType?.replace('; codecs="opus"', ';codecs=opus'),
+    mimeType?.replace('; codecs="opus"', '; codecs=opus'),
+  ].filter(Boolean);
+  return candidates.find((candidate) => window.MediaSource.isTypeSupported(candidate)) || null;
 }
 
 function streamIsCurrent(stream, currentStream, requestId, identifiers = {}) {
@@ -40,13 +60,22 @@ export function useSpeechSynthesis() {
   const ttsAbortRef = useRef(null);
   const requestIdRef = useRef(0);
 
-  const cleanupAudio = useCallback(() => {
+  const cleanupAudio = useCallback((reason = 'cancelled') => {
     const stream = streamRef.current;
     if (stream) {
+      if (reason === 'barge_in' && !Number.isFinite(stream.trace.barge_in_to_audio_stop_ms)) {
+        stream.trace.barge_in_to_audio_stop_ms = 0;
+      }
       stream.cancelled = true;
       stream.pending.length = 0;
       stream.pendingBytes = 0;
       stream.capacityWaiters.splice(0).forEach((waiter) => waiter.resolve(false));
+      if (reason === 'barge_in') {
+        stream.options.onTrace?.(
+          deriveAudioTrace(stream.trace),
+          { phase: 'barge_in', final: false },
+        );
+      }
     }
 
     if (stream?.mediaSource?.readyState === 'open') {
@@ -67,7 +96,6 @@ export function useSpeechSynthesis() {
       audioRef.current.onended = null;
       audioRef.current.onerror = null;
       audioRef.current.src = '';
-      audioRef.current = null;
     }
     if (urlRef.current) {
       URL.revokeObjectURL(urlRef.current);
@@ -75,30 +103,45 @@ export function useSpeechSynthesis() {
     }
   }, []);
 
-  const cancel = useCallback(() => {
+  const cancel = useCallback((reason = 'cancelled') => {
     requestIdRef.current += 1;
     if (ttsAbortRef.current) {
       ttsAbortRef.current.abort();
       ttsAbortRef.current = null;
     }
-    cleanupAudio();
+    const stream = streamRef.current;
+    if (reason === 'barge_in' && stream?.audio && !stream.audio.paused) {
+      const startedAt = monotonicNow();
+      stream.audio.pause();
+      stream.trace.t_audio_stopped = monotonicNow();
+      stream.trace.barge_in_to_audio_stop_ms = stream.trace.t_audio_stopped - startedAt;
+    }
+    cleanupAudio(reason);
     setIsSpeaking(false);
   }, [cleanupAudio]);
 
   const startStreaming = useCallback((mimeType, options = {}) => {
     cancel();
-    if (
-      typeof window === 'undefined'
-      || !window.MediaSource
-      || !window.MediaSource.isTypeSupported(mimeType)
-    ) {
+    const resolvedMimeType = supportedMimeType(mimeType);
+    if (!resolvedMimeType || typeof window.Audio !== 'function') {
+      options.onUnsupported?.({
+        reason: typeof window.MediaSource !== 'function'
+          ? 'media_source_unavailable'
+          : !resolvedMimeType
+            ? 'media_source_mime_unsupported'
+            : 'audio_element_unavailable',
+        requestedMimeType: mimeType,
+      });
       return false;
     }
 
     const requestId = requestIdRef.current;
     const mediaSource = new MediaSource();
-    const audio = new Audio();
+    const audio = audioRef.current || new Audio();
     const url = URL.createObjectURL(mediaSource);
+    const startBufferMs = getAudioStartBufferMs(options.startBufferMs);
+    audio.pause();
+    audio.src = '';
     const stream = {
       requestId,
       sessionId: options.sessionId || null,
@@ -114,14 +157,18 @@ export function useSpeechSynthesis() {
       playRequested: false,
       playbackReported: false,
       sourceOpen: false,
-      mimeType,
+      mimeType: resolvedMimeType,
       options,
+      startBufferMs,
+      trace: createAudioTrace(startBufferMs),
     };
+    stream.trace.audio_mime_type = resolvedMimeType;
     streamRef.current = stream;
     audioRef.current = audio;
     urlRef.current = url;
     audio.src = url;
     audio.preload = 'auto';
+    audio.playsInline = true;
 
     const hasCapacity = (bytes) => (
       stream.pending.length < MAX_PENDING_CHUNKS
@@ -158,6 +205,53 @@ export function useSpeechSynthesis() {
       return Math.max(0, end - (audio.currentTime || 0));
     };
 
+    const recordQueueDepth = () => {
+      const depthMs = bufferedDuration() * 1000;
+      if (!Number.isFinite(depthMs)) return;
+      stream.trace.minimum_queue_depth_ms = stream.trace.minimum_queue_depth_ms == null
+        ? depthMs
+        : Math.min(stream.trace.minimum_queue_depth_ms, depthMs);
+      stream.trace.maximum_queue_depth_ms = stream.trace.maximum_queue_depth_ms == null
+        ? depthMs
+        : Math.max(stream.trace.maximum_queue_depth_ms, depthMs);
+      stream.trace._queue_depth_total_ms += depthMs;
+      stream.trace._queue_depth_samples += 1;
+    };
+
+    const emitTrace = (phase, final = false) => {
+      stream.options.onTrace?.(
+        deriveAudioTrace(stream.trace),
+        { phase, final },
+      );
+    };
+
+    const finishUnderrun = () => {
+      if (stream.trace._waiting_started == null) return;
+      stream.trace.audio_underrun_total_ms += Math.max(
+        0,
+        monotonicNow() - stream.trace._waiting_started,
+      );
+      stream.trace._waiting_started = null;
+    };
+
+    const schedulePlaybackIfReady = () => {
+      if (stream.playRequested || stream.cancelled) return;
+      const depthMs = bufferedDuration() * 1000;
+      recordQueueDepth();
+      const hasStartupBuffer = Number.isFinite(depthMs) && depthMs >= stream.startBufferMs;
+      const hasFinishedBuffer = stream.ended && Number.isFinite(depthMs) && depthMs > 0;
+      if (!hasStartupBuffer && !hasFinishedBuffer) return;
+
+      stream.playRequested = true;
+      stream.trace.t_first_audio_scheduled = monotonicNow();
+      stream.trace.t_first_audio_scheduled_wall_ms = Date.now();
+      audio.play().catch(() => {
+        // Autoplay policy can reject a stream; never switch providers.
+        emitTrace('play_rejected', true);
+        setIsSpeaking(false);
+      });
+    };
+
     const trimBufferedAudio = () => {
       const sourceBuffer = stream.sourceBuffer;
       if (!sourceBuffer || sourceBuffer.updating || !sourceBuffer.buffered.length) return false;
@@ -191,21 +285,21 @@ export function useSpeechSynthesis() {
         stream.pendingBytes -= chunk.byteLength;
         releaseCapacityWaiters();
         try {
+          stream.trace.t_audio_buffer_append_start = stream.trace.t_audio_buffer_append_start
+            ?? monotonicNow();
           sourceBuffer.appendBuffer(chunk);
-          if (!stream.playRequested) {
-            stream.playRequested = true;
-            audio.play().catch(() => {
-              // Autoplay policy can reject a stream; never switch providers.
-              setIsSpeaking(false);
-            });
+          if (stream.trace.t_audio_buffer_enqueued == null) {
+            stream.trace.t_audio_buffer_enqueued = monotonicNow();
           }
         } catch {
+          emitTrace('append_error', true);
           setIsSpeaking(false);
           cleanupAudio();
         }
         return;
       }
 
+      schedulePlaybackIfReady();
       if (stream.ended && stream.mediaSource.readyState === 'open') {
         try {
           stream.mediaSource.endOfStream();
@@ -220,8 +314,14 @@ export function useSpeechSynthesis() {
       if (!streamIsCurrent(stream, streamRef.current, requestIdRef.current)) return;
       stream.sourceOpen = true;
       try {
-        stream.sourceBuffer = mediaSource.addSourceBuffer(mimeType);
-        stream.sourceBuffer.addEventListener('updateend', pump);
+        stream.sourceBuffer = mediaSource.addSourceBuffer(resolvedMimeType);
+        stream.sourceBuffer.addEventListener('updateend', () => {
+          stream.trace.t_audio_buffer_append_end = stream.trace.t_audio_buffer_append_end
+            ?? monotonicNow();
+          recordQueueDepth();
+          schedulePlaybackIfReady();
+          pump();
+        });
         pump();
       } catch {
         setIsSpeaking(false);
@@ -232,38 +332,98 @@ export function useSpeechSynthesis() {
 
     audio.onplay = () => {
       if (!streamIsCurrent(stream, streamRef.current, requestIdRef.current)) return;
+      stream.trace.t_audio_play_event = monotonicNow();
+    };
+    audio.onplaying = () => {
+      if (!streamIsCurrent(stream, streamRef.current, requestIdRef.current)) return;
+      finishUnderrun();
+      recordQueueDepth();
+      if (stream.trace.t_first_audio_playback_started == null) {
+        stream.trace.t_first_audio_playback_started = monotonicNow();
+        stream.trace.t_first_audio_playback_started_wall_ms = Date.now();
+      }
       setIsSpeaking(true);
       if (!stream.playbackReported) {
         stream.playbackReported = true;
+        const playbackTrace = deriveAudioTrace(stream.trace);
         options.onStart?.('google_cloud_tts_streaming', {
           startedAtMs: Date.now(),
+          startedAtPerfMs: stream.trace.t_first_audio_playback_started,
+          trace: playbackTrace,
         });
+        emitTrace('first_audio_playback_started', false);
       }
     };
-    audio.ontimeupdate = pump;
-    audio.onprogress = pump;
+    audio.onwaiting = () => {
+      if (!streamIsCurrent(stream, streamRef.current, requestIdRef.current)) return;
+      if (stream.playbackReported && stream.trace._waiting_started == null) {
+        stream.trace.audio_underrun_count += 1;
+        stream.trace._waiting_started = monotonicNow();
+      }
+      recordQueueDepth();
+    };
+    audio.ontimeupdate = () => {
+      recordQueueDepth();
+      pump();
+    };
+    audio.onprogress = () => {
+      recordQueueDepth();
+      pump();
+    };
     audio.onended = () => {
       if (!streamIsCurrent(stream, streamRef.current, requestIdRef.current)) return;
+      finishUnderrun();
+      emitTrace('audio_ended', true);
       setIsSpeaking(false);
       cleanupAudio();
     };
     audio.onerror = () => {
       if (!streamIsCurrent(stream, streamRef.current, requestIdRef.current)) return;
+      emitTrace('audio_error', true);
       setIsSpeaking(false);
       cleanupAudio();
     };
     return true;
   }, [cancel, cleanupAudio]);
 
-  const appendStreamingChunk = useCallback(async (audioContent, identifiers = {}) => {
+  const appendStreamingChunk = useCallback(async (
+    audioContent,
+    identifiers = {},
+    audioMeta = {},
+  ) => {
     const stream = streamRef.current;
     if (!streamIsCurrent(stream, streamRef.current, requestIdRef.current, identifiers) || !audioContent) {
       return false;
     }
 
+    const chunkReceivedAt = monotonicNow();
+    stream.trace.audio_chunk_count += 1;
+    if (stream.trace.t_client_first_audio_chunk_received == null) {
+      stream.trace.t_client_first_audio_chunk_received = chunkReceivedAt;
+      stream.trace.t_client_first_audio_chunk_received_wall_ms = Date.now();
+      stream.trace.t_server_first_audio_created = Number.isFinite(
+        Number(audioMeta.serverAudioCreatedAtMs),
+      )
+        ? Number(audioMeta.serverAudioCreatedAtMs)
+        : null;
+      stream.trace.t_server_first_audio_created_ms = Number.isFinite(
+        Number(audioMeta.serverAudioCreatedMs),
+      )
+        ? Number(audioMeta.serverAudioCreatedMs)
+        : null;
+    } else if (stream.trace.t_second_audio_chunk_received == null) {
+      stream.trace.t_second_audio_chunk_received = chunkReceivedAt;
+    }
+
     let chunk;
     try {
+      if (stream.trace.t_audio_chunk_decode_start == null) {
+        stream.trace.t_audio_chunk_decode_start = monotonicNow();
+      }
       chunk = decodeBase64(audioContent);
+      if (stream.trace.t_audio_chunk_decode_end == null) {
+        stream.trace.t_audio_chunk_decode_end = monotonicNow();
+      }
     } catch {
       setIsSpeaking(false);
       cleanupAudio();
@@ -274,6 +434,8 @@ export function useSpeechSynthesis() {
       cleanupAudio();
       return false;
     }
+
+    stream.trace.audio_bytes += chunk.byteLength;
 
     const accepted = await stream.waitForCapacity(chunk.byteLength);
     if (!accepted || !streamIsCurrent(stream, streamRef.current, requestIdRef.current, identifiers)) {
@@ -289,37 +451,72 @@ export function useSpeechSynthesis() {
     const stream = streamRef.current;
     if (!streamIsCurrent(stream, streamRef.current, requestIdRef.current, identifiers)) return;
     stream.ended = true;
+    stream.trace.t_stream_done = monotonicNow();
+    stream.options.onTrace?.(
+      deriveAudioTrace(stream.trace),
+      { phase: 'stream_done', final: true },
+    );
     stream.pump?.();
   }, []);
 
   const playBatchAudio = useCallback((cloudAudio, options = {}) => {
+    const trace = createAudioTrace(0);
+    trace.audio_transport = 'batch_mp3_fallback';
+    trace.audio_mime_type = 'audio/mp3';
+    trace.t_client_first_audio_chunk_received = monotonicNow();
+    trace.t_client_first_audio_chunk_received_wall_ms = Date.now();
+    trace.audio_chunk_count = 1;
     try {
+      trace.t_audio_chunk_decode_start = monotonicNow();
       const bytes = decodeBase64(cloudAudio);
+      trace.t_audio_chunk_decode_end = monotonicNow();
+      trace.audio_bytes = bytes.byteLength;
       const url = URL.createObjectURL(new Blob([bytes], { type: 'audio/mp3' }));
-      const audio = new Audio(url);
+      const audio = audioRef.current || new Audio();
       const requestId = requestIdRef.current;
+      audio.pause();
+      audio.src = url;
+      audio.preload = 'auto';
+      audio.playsInline = true;
+      audio.load?.();
+      trace.t_audio_buffer_enqueued = monotonicNow();
+      trace.t_first_audio_scheduled = monotonicNow();
+      trace.t_stream_done = trace.t_first_audio_scheduled;
       urlRef.current = url;
       audioRef.current = audio;
       audio.onplay = () => {
         if (audioRef.current !== audio || requestId !== requestIdRef.current) return;
+      };
+      audio.onplaying = () => {
+        if (audioRef.current !== audio || requestId !== requestIdRef.current) return;
+        trace.t_first_audio_playback_started = monotonicNow();
+        trace.t_first_audio_playback_started_wall_ms = Date.now();
         setIsSpeaking(true);
-        options.onStart?.('google_cloud_tts', { startedAtMs: Date.now() });
+        options.onStart?.('google_cloud_tts', {
+          startedAtMs: Date.now(),
+          trace: deriveAudioTrace(trace),
+        });
+        options.onTrace?.(deriveAudioTrace(trace), { phase: 'first_audio_playback_started', final: false });
       };
       audio.onended = () => {
         if (audioRef.current !== audio || requestId !== requestIdRef.current) return;
+        options.onTrace?.(deriveAudioTrace(trace), { phase: 'audio_ended', final: true });
         setIsSpeaking(false);
         cleanupAudio();
       };
       audio.onerror = () => {
         if (audioRef.current !== audio || requestId !== requestIdRef.current) return;
+        options.onTrace?.(deriveAudioTrace(trace), { phase: 'audio_error', final: true });
         setIsSpeaking(false);
         cleanupAudio();
       };
       audio.play().catch(() => {
+        options.onTrace?.(deriveAudioTrace(trace), { phase: 'play_rejected', final: true });
         setIsSpeaking(false);
         cleanupAudio();
       });
     } catch {
+      options.onTrace?.(deriveAudioTrace(trace), { phase: 'decode_error', final: true });
       setIsSpeaking(false);
     }
   }, [cleanupAudio]);

@@ -93,6 +93,54 @@ def test_client_audio_delivery_metrics_are_supported():
         assert response.status_code == 200
 
 
+def test_client_audio_trace_is_structured_and_does_not_store_payload_text():
+    captured = []
+    with patched(main, "log_latency_event", lambda *args, **kwargs: captured.append((args, kwargs))):
+        response = TestClient(main.app).post(
+            "/agent/analytics/audio-trace",
+            json={
+                "session_id": "phase9-trace",
+                "turn_id": "turn-trace",
+                "trace": {
+                    "audio_transport": "sse_base64",
+                    "t_client_first_audio_chunk_received": 10.0,
+                    "t_first_audio_playback_started": 175.0,
+                    "client_audio_startup_ms": 165.0,
+                    "audio_underrun_count": 0,
+                    "reply_text": "should never be logged",
+                },
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {"accepted": True}
+    assert captured[0][0] == ("client_audio_trace",)
+    assert captured[0][1]["client_audio_startup_ms"] == 165.0
+    assert "reply_text" not in captured[0][1]
+
+
+def test_client_audio_startup_metrics_are_supported():
+    for metric in (
+        "client_first_audio_startup_ms",
+        "server_audio_to_speaker_ms",
+        "network_first_audio_ms",
+        "decode_first_chunk_ms",
+        "buffer_wait_before_play_ms",
+        "audio_context_resume_ms",
+        "scheduling_wait_ms",
+    ):
+        response = TestClient(main.app).post(
+            "/agent/analytics/latency",
+            json={
+                "session_id": "phase9-startup-metrics",
+                "turn_id": "turn-startup-metrics",
+                "metric": metric,
+                "duration_ms": 12.5,
+            },
+        )
+        assert response.status_code == 200
+
+
 def test_stream_emits_phase9_events_and_preserves_legacy_events():
     session_id = "phase9-stream"
     save_session_state(AgentSessionState(
@@ -227,6 +275,21 @@ def test_analytics_reports_latency_percentiles_and_voice_metrics():
             "metric": "eos_to_first_audio_ms",
             "duration_ms": 100,
         },
+        {
+            "event_type": "client_audio_trace",
+            "client_audio_startup_ms": 80,
+            "server_audio_to_speaker_ms": 95,
+            "network_first_audio_ms": 10,
+            "decode_first_chunk_ms": 2,
+            "buffer_wait_before_play_ms": 50,
+            "audio_context_resume_ms": 0,
+            "scheduling_wait_ms": 3,
+            "audio_underrun_count": 1,
+            "audio_underrun_total_ms": 4,
+            "minimum_queue_depth_ms": 40,
+            "average_queue_depth_ms": 100,
+            "maximum_queue_depth_ms": 180,
+        },
     ]
     with TemporaryDirectory() as temp_dir:
         analytics_path = Path(temp_dir) / "analytics.jsonl"
@@ -246,6 +309,8 @@ def test_analytics_reports_latency_percentiles_and_voice_metrics():
     assert latency["rag_total"]["p50_ms"] == 200.0
     assert latency["eos_to_first_text"]["p50_ms"] == 50.0
     assert latency["eos_to_first_audio"]["p95_ms"] == 100.0
+    assert latency["client_first_audio_startup"]["p50_ms"] == 80.0
+    assert latency["audio_underrun_count"]["p50_ms"] == 1.0
 
 
 def run_all() -> int:

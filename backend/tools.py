@@ -25,6 +25,7 @@ except ImportError:
     pass
 
 from supabase import create_client, Client
+from db_metrics import instrument_supabase_client
 from booking_guard import BookingConfirmationRequired, booking_execution_is_authorized
 from datetime_format import format_datetime_for_user
 from logger import time_tool
@@ -37,9 +38,11 @@ from procedure_resolver import (
 # ---------------------------------------------------------------------------
 # Supabase client (module-level singleton)
 # ---------------------------------------------------------------------------
-_supabase: Client = create_client(
-    os.environ["SUPABASE_URL"],
-    os.environ["SUPABASE_KEY"],
+_supabase: Client = instrument_supabase_client(
+    create_client(
+        os.environ["SUPABASE_URL"],
+        os.environ["SUPABASE_KEY"],
+    )
 )
 
 # ---------------------------------------------------------------------------
