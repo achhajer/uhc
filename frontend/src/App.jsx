@@ -1,7 +1,6 @@
 import { useCallback, useMemo, useState } from 'react';
 import './App.css';
 import Header from './components/Header';
-import MemberCard from './components/MemberCard';
 import VoiceControls from './components/VoiceControls';
 import ConversationHistory from './components/ConversationHistory';
 import ErrorBanner from './components/ErrorBanner';
@@ -151,7 +150,7 @@ export default function App() {
 
   return (
     <div className="app-shell">
-      <Header />
+      <Header member={member} />
       <main className="app-main">
         <ErrorBanner
           message={error || speech.error}
@@ -172,19 +171,22 @@ export default function App() {
               onStartListening={speech.start}
               onStopListening={speech.stop}
             />
-            <ConversationHistory transcript={transcript} />
+            <section className="benefits-column" aria-label="Benefits details">
+              <div className="benefits-content">
+                {activeCard || (
+                  <section className="context-empty">
+                    <span className="eyebrow">Secure voice session</span>
+                    <h2>Benefits details appear here</h2>
+                    <p>Coverage, cost, and scheduling results will appear here.</p>
+                    <span className="privacy-note">Verification details are masked.</span>
+                  </section>
+                )}
+              </div>
+              <p className="prototype-disclaimer">Prototype demo — benefit and scheduling data is simulated.</p>
+            </section>
           </section>
-          <aside className="context-column">
-            <MemberCard member={member} />
-            {activeCard || (
-              <section className="context-empty">
-                <span className="eyebrow">Secure voice session</span>
-                <h2>Your benefits details will appear here</h2>
-                <p>Tap the microphone and speak naturally. Your message is sent automatically when you finish speaking.</p>
-                <span className="privacy-note">Verification information is masked in the conversation history.</span>
-              </section>
-            )}
-            <p className="prototype-disclaimer">Prototype demo — provider, plan, coverage, cost, and scheduling information is simulated.</p>
+          <aside className="messages-column">
+            <ConversationHistory transcript={transcript} />
           </aside>
         </div>
       </main>

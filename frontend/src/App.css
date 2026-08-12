@@ -33,16 +33,24 @@ button:focus-visible, input:focus-visible { outline: 3px solid rgba(24, 166, 189
 .app-header .eyebrow { color: #bdf4ed; }
 .header-status { display: flex; align-items: center; gap: 8px; padding: 7px 11px; border: 1px solid rgba(255,255,255,0.22); border-radius: 999px; color: rgba(255,255,255,0.84); font-size: 0.76rem; white-space: nowrap; }
 .status-dot { width: 7px; height: 7px; border-radius: 50%; background: #77e0aa; box-shadow: 0 0 0 4px rgba(119,224,170,0.16); }
+.header-member-status { gap: 8px; padding: 5px 11px 5px 5px; }
+.header-member-avatar { width: 28px; height: 28px; display: grid; place-items: center; border-radius: 50%; color: var(--navy); background: #bdf4ed; font-size: 0.75rem; font-weight: 850; }
+.header-member-copy { display: grid; gap: 1px; }
+.header-member-copy strong { color: #fff; font-size: 0.76rem; line-height: 1.1; }
+.header-member-copy small { display: flex; align-items: center; gap: 5px; color: rgba(255,255,255,0.72); font-size: 0.64rem; line-height: 1.1; }
+.header-member-copy .status-dot { width: 6px; height: 6px; box-shadow: 0 0 0 3px rgba(119,224,170,0.14); }
 
 .app-main { width: 100%; max-width: none; flex: 1 1 auto; height: auto; min-height: 0; margin: 0 auto; padding: 20px clamp(20px, 4vw, 64px) 24px; display: flex; flex-direction: column; gap: 14px; overflow: hidden; }
-.workspace-grid { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(360px, 0.85fr); gap: 18px; overflow: hidden; }
-.conversation-column, .context-column { min-height: 0; display: grid; gap: 14px; }
+.workspace-grid { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr); gap: 18px; overflow: hidden; }
+.conversation-column, .benefits-column, .messages-column { min-height: 0; display: grid; gap: 14px; }
 .conversation-column { grid-template-rows: auto minmax(0, 1fr); }
-.context-column { align-content: start; overflow-y: auto; padding-right: 2px; }
-.context-empty { min-height: 260px; display: grid; align-content: center; padding: 28px; border: 1px solid var(--line); border-radius: var(--radius); background: linear-gradient(145deg, #ffffff, #f2f7ff); box-shadow: var(--shadow-soft); }
-.context-empty h2 { max-width: 360px; margin-top: 6px; color: var(--ink); font-size: clamp(1.3rem, 2.2vw, 1.8rem); letter-spacing: -0.035em; }
-.context-empty p { max-width: 420px; margin-top: 10px; color: var(--ink-soft); font-size: 0.88rem; line-height: 1.6; }
-.privacy-note { display: inline-flex; width: fit-content; margin-top: 18px; padding: 7px 10px; border-radius: 999px; color: var(--success); background: var(--success-bg); font-size: 0.72rem; font-weight: 800; }
+.benefits-column { grid-template-rows: minmax(0, 1fr) auto; overflow: hidden; }
+.benefits-content { min-height: 0; overflow-y: auto; padding-right: 2px; }
+.messages-column { grid-template-rows: minmax(0, 1fr); overflow: hidden; }
+.context-empty { min-height: 100%; display: grid; align-content: center; padding: 18px 20px; border: 1px solid var(--line); border-radius: var(--radius); background: linear-gradient(145deg, #ffffff, #f2f7ff); box-shadow: var(--shadow-soft); }
+.context-empty h2 { max-width: none; margin-top: 4px; color: var(--ink); font-size: clamp(1.15rem, 2vw, 1.5rem); letter-spacing: -0.035em; }
+.context-empty p { max-width: none; margin-top: 7px; color: var(--ink-soft); font-size: 0.8rem; line-height: 1.45; }
+.privacy-note { display: inline-flex; width: fit-content; margin-top: 12px; padding: 6px 9px; border-radius: 999px; color: var(--success); background: var(--success-bg); font-size: 0.68rem; font-weight: 800; }
 .member-card, .progress-panel, .interaction-card, .history-card, .result-card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow-soft); }
 .member-card { display: flex; align-items: center; gap: 13px; padding: 16px 18px; }
 .member-avatar { width: 44px; height: 44px; display: grid; place-items: center; flex: 0 0 auto; border-radius: 14px; color: #fff; background: var(--success); font-weight: 800; font-size: 1.15rem; }
@@ -141,6 +149,9 @@ button:focus-visible, input:focus-visible { outline: 3px solid rgba(24, 166, 189
 
 .history-card { min-height: 0; padding: 20px; display: grid; grid-template-rows: auto minmax(0, 1fr); overflow: hidden; }
 .chat-history { min-height: 0; display: grid; align-content: start; gap: 11px; margin-top: 15px; padding-right: 3px; overflow-y: auto; }
+.messages-column .history-card { height: 100%; }
+.messages-column .chat-history { gap: 8px; margin-top: 12px; }
+.messages-column .chat-bubble { max-width: 90%; padding: 9px 12px; }
 .chat-bubble { max-width: 84%; padding: 11px 13px; border-radius: 14px; }
 .chat-bubble.user { justify-self: end; color: #fff; background: var(--navy); border-bottom-right-radius: 4px; }
 .chat-bubble.assistant { justify-self: start; border: 1px solid var(--line); color: var(--ink); background: #f7f9fc; border-bottom-left-radius: 4px; }
@@ -161,11 +172,14 @@ button:focus-visible, input:focus-visible { outline: 3px solid rgba(24, 166, 189
 @media (max-width: 700px) {
   .app-shell { height: auto; min-height: 100dvh; overflow: visible; }
   .app-header { padding: 20px 18px; }
-  .header-status { display: none; }
+  .header-status { padding-right: 8px; padding-left: 8px; font-size: 0.68rem; }
+  .header-member-status { padding-left: 5px; }
   .app-main { height: auto; padding: 17px 12px 35px; gap: 12px; overflow: visible; }
   .workspace-grid { grid-template-columns: 1fr; overflow: visible; }
-  .conversation-column, .context-column { min-height: auto; }
-  .context-column { overflow: visible; }
+  .conversation-column, .benefits-column, .messages-column { min-height: auto; }
+  .benefits-column { overflow: visible; }
+  .benefits-content { overflow: visible; }
+  .messages-column { min-height: 360px; overflow: visible; }
   .member-card, .progress-panel, .interaction-card, .history-card, .result-card { border-radius: 15px; }
   .member-card, .interaction-card, .history-card, .result-card { padding: 16px; }
   .verified-pill, .step-caption, .muted-label { font-size: 0.66rem; }
