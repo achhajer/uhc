@@ -39,7 +39,7 @@ import time
 import logging
 import inspect
 from queue import Empty, Queue
-from threading import Event, Thread
+from threading import Event, RLock, Thread, Timer
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Callable
@@ -74,6 +74,7 @@ from tts import (
     get_google_streaming_tts,
     get_streaming_audio_encoding,
     get_streaming_audio_mime_type,
+    get_tts_phrase_config,
     get_tts_mode,
     reset_last_tts_metrics,
     synthesize_speech,
@@ -2320,49 +2321,171 @@ def _sse_event(payload: dict[str, Any]) -> str:
     return f"data: {json.dumps(payload, default=str)}\n\n"
 
 
-class _StreamingPhraseBuffer:
-    """Turn model deltas into sentence-sized Google TTS inputs.
+def _client_eos_elapsed_ms(
+    body: MessageRequest,
+    now_epoch_ms: float | None = None,
+) -> float | None:
+    """Approximate elapsed time from client EOS to a backend milestone.
 
-    Google recommends complete terminating sentences for streaming input. The
-    buffer preserves every character, flushes at sentence punctuation, and
-    bounds an answer that has no punctuation so a long model turn still starts
-    speaking before generation completes.
+    The browser and API normally share the workstation clock.  Clamp clock
+    skew to zero so a small timestamp mismatch cannot produce a negative
+    latency.  The client also reports its own on-play value separately.
+    """
+    if body.client_eos_at_ms is None:
+        return None
+    current_ms = now_epoch_ms if now_epoch_ms is not None else time.time() * 1000.0
+    return round(max(0.0, current_ms - float(body.client_eos_at_ms)), 2)
+
+
+class _StreamingPhraseBuffer:
+    """Turn model deltas into natural, low-latency Google TTS phrases.
+
+    The model and timer callback can both produce phrases, so this class is
+    lock-protected.  A sentence boundary is preferred, a comma/semicolon/
+    colon is accepted once the minimum word count is reached, and the maximum
+    word/latency limits guarantee progress for long or paused generations.
+    Every split is made at a character boundary already present in the model
+    text; no text is synthesized, discarded, or reordered.
     """
 
-    _BOUNDARY = re.compile(r"(?<=[.!?])\s+")
-    _MAX_CHARS = 180
+    _WORD = re.compile(r"\b[\w']+\b")
+    _SENTENCE_BOUNDARY = re.compile(r"(?<=[.!?])(?:\s+|$)")
+    _NATURAL_BOUNDARY = re.compile(r"(?<=[,;:])(?:\s+|$)")
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        config: Any | None = None,
+        on_timer_flush: Callable[[list[str]], None] | None = None,
+    ) -> None:
+        phrase_config = config or get_tts_phrase_config()
+        self.min_words = int(phrase_config.min_words)
+        self.max_words = max(self.min_words, int(phrase_config.max_words))
+        self.max_phrase_ms = float(phrase_config.max_phrase_ms)
+        self._on_timer_flush = on_timer_flush
         self._buffer = ""
+        self._buffer_started_at: float | None = None
+        self._timer: Timer | None = None
+        self._closed = False
+        self._lock = RLock()
+
+    @classmethod
+    def _word_count(cls, text: str) -> int:
+        return len(cls._WORD.findall(text))
+
+    def _cancel_timer_locked(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+    def _arm_timer_locked(self) -> None:
+        if self._timer is not None or not self._buffer or self._closed:
+            return
+        timer = Timer(self.max_phrase_ms / 1000.0, self._flush_on_timer)
+        timer.daemon = True
+        self._timer = timer
+        timer.start()
+
+    def _take_locked(self, split_at: int) -> str:
+        split_at = max(1, min(len(self._buffer), split_at))
+        phrase = self._buffer[:split_at]
+        self._buffer = self._buffer[split_at:]
+        return phrase
+
+    def _split_at_max_words_locked(self) -> int:
+        matches = list(self._WORD.finditer(self._buffer))
+        if len(matches) < self.max_words:
+            return len(self._buffer)
+        target_end = matches[self.max_words - 1].end()
+        trailing = re.search(r"\s+", self._buffer[target_end:])
+        if trailing is not None:
+            return target_end + trailing.end()
+        return target_end
+
+    def _drain_ready_locked(self) -> list[str]:
+        phrases: list[str] = []
+        while self._buffer:
+            sentence = self._SENTENCE_BOUNDARY.search(self._buffer)
+            if sentence is not None:
+                candidate = self._buffer[: sentence.end()]
+                candidate_words = self._word_count(candidate)
+                # A terminating sentence is already a natural speech unit;
+                # do not hold short but complete responses behind the word
+                # threshold.  The minimum applies to non-sentence
+                # punctuation and timer-free fragments.
+                if 1 <= candidate_words <= self.max_words:
+                    phrases.append(self._take_locked(sentence.end()))
+                    continue
+
+            natural = self._NATURAL_BOUNDARY.search(self._buffer)
+            if natural is not None:
+                candidate = self._buffer[: natural.end()]
+                candidate_words = self._word_count(candidate)
+                if self.min_words <= candidate_words <= self.max_words:
+                    phrases.append(self._take_locked(natural.end()))
+                    continue
+
+            if self._word_count(self._buffer) >= self.max_words:
+                phrases.append(self._take_locked(self._split_at_max_words_locked()))
+                continue
+            break
+        return [phrase for phrase in phrases if phrase.strip()]
+
+    def _flush_on_timer(self) -> None:
+        with self._lock:
+            self._timer = None
+            if self._closed or not self._buffer:
+                return
+            # The latency threshold is an explicit permission to send the
+            # current natural fragment even when it has fewer than min_words.
+            phrases = [self._take_locked(len(self._buffer))]
+            if self._buffer:
+                self._buffer_started_at = time.perf_counter()
+                self._arm_timer_locked()
+            else:
+                self._buffer_started_at = None
+            # Deliver while holding the re-entrant lock.  This closes the
+            # small race where model completion could enqueue the sentinel
+            # between the timer taking its phrase and invoking the callback.
+            if phrases and self._on_timer_flush is not None:
+                try:
+                    self._on_timer_flush([phrase for phrase in phrases if phrase.strip()])
+                except Exception:
+                    log.exception("TTS phrase timer callback failed")
 
     def push(self, text: str) -> list[str]:
         if not text:
             return []
-        self._buffer += text
-        phrases: list[str] = []
-        while True:
-            boundary = self._BOUNDARY.search(self._buffer)
-            if boundary is None:
-                break
-            phrase = self._buffer[: boundary.end()]
-            self._buffer = self._buffer[boundary.end() :]
-            if phrase.strip():
-                phrases.append(phrase)
-
-        while len(self._buffer) >= self._MAX_CHARS:
-            split_at = self._buffer.rfind(" ", 0, self._MAX_CHARS + 1)
-            if split_at <= 0:
-                split_at = self._MAX_CHARS
-            phrase = self._buffer[:split_at]
-            self._buffer = self._buffer[split_at:]
-            if phrase.strip():
-                phrases.append(phrase)
-        return phrases
+        with self._lock:
+            if self._closed:
+                return []
+            if not self._buffer:
+                self._buffer_started_at = time.perf_counter()
+            self._buffer += text
+            phrases = self._drain_ready_locked()
+            if phrases:
+                self._cancel_timer_locked()
+                if self._buffer:
+                    self._buffer_started_at = time.perf_counter()
+            if self._buffer:
+                self._arm_timer_locked()
+            else:
+                self._buffer_started_at = None
+                self._cancel_timer_locked()
+            return phrases
 
     def flush(self) -> list[str]:
-        phrase = self._buffer
-        self._buffer = ""
-        return [phrase] if phrase.strip() else []
+        with self._lock:
+            self._cancel_timer_locked()
+            phrase = self._buffer
+            self._buffer = ""
+            self._buffer_started_at = None
+            return [phrase] if phrase.strip() else []
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._cancel_timer_locked()
 
 
 _TTS_TEXT_SENTINEL = object()
@@ -2438,10 +2561,42 @@ def _stream_model_route_response(
         )
         tts_cancel_event = Event()
         tts_input_closed = Event()
-        tts_phrase_buffer = _StreamingPhraseBuffer()
+        tts_phrase_config = get_tts_phrase_config()
+        first_speakable_phrase_at: float | None = None
+        phrase_count = 0
         model_delta_seen = Event()
         tts_thread: Thread | None = None
         tts_metrics: dict[str, Any] = {}
+        model_request_started_at: float | None = None
+
+        def queue_tts_phrases(phrases: list[str]) -> None:
+            nonlocal first_speakable_phrase_at, phrase_count
+            if tts_text_queue is None or tts_cancel_event.is_set():
+                return
+            for phrase in phrases:
+                if not str(phrase).strip() or tts_cancel_event.is_set():
+                    continue
+                phrase_count += 1
+                if first_speakable_phrase_at is None:
+                    first_speakable_phrase_at = time.perf_counter()
+                    first_speakable_ms = (
+                        first_speakable_phrase_at - request_started
+                    ) * 1000.0
+                    log_latency_event(
+                        "first_speakable_phrase",
+                        session_id=body.session_id,
+                        turn_id=stream_turn_id,
+                        duration_ms=first_speakable_ms,
+                        status="success",
+                        path="stream",
+                        word_count=len(re.findall(r"\b[\w']+\b", str(phrase))),
+                    )
+                tts_text_queue.put(str(phrase))
+
+        tts_phrase_buffer = _StreamingPhraseBuffer(
+            config=tts_phrase_config,
+            on_timer_flush=queue_tts_phrases,
+        )
 
         def close_tts_input() -> None:
             if not streaming_tts_enabled or tts_text_queue is None:
@@ -2507,6 +2662,15 @@ def _stream_model_route_response(
                     tts_metrics = metrics.as_dict()
                 elif isinstance(metrics, dict):
                     tts_metrics = dict(metrics)
+                if tts_metrics.get("first_tts_text_sent_ms", 0.0):
+                    log_latency_event(
+                        "phrase_sent_to_google",
+                        session_id=body.session_id,
+                        turn_id=stream_turn_id,
+                        duration_ms=float(tts_metrics["first_tts_text_sent_ms"]),
+                        status="success",
+                        path="stream",
+                    )
             except GoogleStreamingTTSError as exc:
                 log.warning("Google streaming TTS unavailable: %s", exc)
                 event_queue.put((
@@ -2549,15 +2713,18 @@ def _stream_model_route_response(
                 and tts_text_queue is not None
                 and event.get("type") == "model_text_delta"
             ):
-                for phrase in tts_phrase_buffer.push(str(event.get("text") or "")):
-                    tts_text_queue.put(phrase)
+                queue_tts_phrases(
+                    tts_phrase_buffer.push(str(event.get("text") or ""))
+                )
 
         def worker() -> None:
+            nonlocal model_request_started_at
             timezone_token = set_display_timezone(body.client_timezone)
             session_token = active_session_id.set(body.session_id)
             tools_token = current_turn_tools.set(worker_tools)
             turn_token = current_turn_id.set(stream_turn_id)
             try:
+                model_request_started_at = time.perf_counter()
                 turn_result = turn_runner(receive_event)
                 if streaming_tts_enabled and tts_text_queue is not None:
                     # Compatibility runners may not expose model deltas. Feed
@@ -2566,13 +2733,13 @@ def _stream_model_route_response(
                     if not model_delta_seen.is_set():
                         fallback_text = _reply_from_turn_result(turn_result)
                         if fallback_text:
-                            for phrase in tts_phrase_buffer.push(fallback_text):
-                                tts_text_queue.put(phrase)
-                    for phrase in tts_phrase_buffer.flush():
-                        tts_text_queue.put(phrase)
+                            queue_tts_phrases(tts_phrase_buffer.push(fallback_text))
+                    queue_tts_phrases(tts_phrase_buffer.flush())
+                    tts_phrase_buffer.close()
                     close_tts_input()
                 event_queue.put(("result", turn_result))
             except BaseException as exc:  # propagate through the SSE boundary
+                tts_phrase_buffer.close()
                 close_tts_input()
                 event_queue.put(("error", exc))
             finally:
@@ -2601,6 +2768,8 @@ def _stream_model_route_response(
         stream_error: BaseException | None = None
         result_received = False
         tts_finished = not streaming_tts_enabled
+        first_audio_delivered_ms: float | None = None
+        eos_to_first_audio_ms: float | None = None
         try:
             while not (result_received and tts_finished):
                 try:
@@ -2645,10 +2814,27 @@ def _stream_model_route_response(
                         # Preserve the established stream event for clients
                         # that already consume text_delta.
                         yield _sse_event({"type": "text_delta", "text": text_delta})
-                    elif event_type in {"audio_chunk", "tts_error"}:
+                    elif event_type == "audio_chunk":
                         # Audio is base64 encoded per chunk only because SSE is
                         # a text transport; the backend never builds a full
                         # audio file before yielding these events.
+                        if first_audio_delivered_ms is None:
+                            first_audio_delivered_ms = round(
+                                (time.perf_counter() - request_started) * 1000.0,
+                                2,
+                            )
+                            eos_to_first_audio_ms = _client_eos_elapsed_ms(body)
+                            log_latency_event(
+                                "first_audio_delivered",
+                                session_id=body.session_id,
+                                turn_id=stream_turn_id,
+                                duration_ms=first_audio_delivered_ms,
+                                status="success",
+                                path="stream",
+                                eos_to_first_audio_ms=eos_to_first_audio_ms,
+                            )
+                        yield _sse_event(event)
+                    elif event_type == "tts_error":
                         yield _sse_event(event)
                     elif event_type in {"tool_start", "tool_end"}:
                         # Tool arguments/results are intentionally not exposed
@@ -2676,6 +2862,7 @@ def _stream_model_route_response(
             # Closing an SSE response (for example after barge-in) stops new
             # text inputs and asks both the model and Google RPC to finish.
             tts_cancel_event.set()
+            tts_phrase_buffer.close()
             close_tts_input()
             worker_thread.join(timeout=0.5)
             if tts_thread is not None:
@@ -2843,9 +3030,60 @@ def _stream_model_route_response(
         except Exception:
             log.exception("Failed to persist streamed transcript")
 
+        model_start_offset_ms = (
+            (model_request_started_at - request_started) * 1000.0
+            if model_request_started_at is not None
+            else 0.0
+        )
+        model_metric_values = {
+            "first_model_token_ms": float(
+                turn_timing.get(
+                    "first_model_token_ms",
+                    turn_timing.get("ttft_ms", 0.0),
+                )
+            ),
+            "first_model_text_delta_ms": float(
+                turn_timing.get("first_model_text_delta_ms", 0.0)
+            ),
+            "model_complete_ms": float(
+                turn_timing.get(
+                    "model_complete_ms",
+                    turn_timing.get("llm_ms", 0.0),
+                )
+            ),
+        }
+        model_timing_from_request = {
+            key: round(
+                model_start_offset_ms
+                + model_metric_values[key],
+                2,
+            )
+            for key in (
+                "first_model_token_ms",
+                "first_model_text_delta_ms",
+                "model_complete_ms",
+            )
+        }
         stream_timing = {
             "db_ms": round(float(db_ms), 2),
             "routing_ms": round(float(routing_ms), 2),
+            "routing_start_ms": round(float(db_ms), 2),
+            "routing_end_ms": round(float(db_ms + routing_ms), 2),
+            "model_request_start_ms": round(
+                model_start_offset_ms,
+                2,
+            )
+            if model_request_started_at is not None
+            else None,
+            "first_model_token_from_request_ms": model_timing_from_request[
+                "first_model_token_ms"
+            ],
+            "first_model_text_delta_from_request_ms": model_timing_from_request[
+                "first_model_text_delta_ms"
+            ],
+            "model_complete_from_request_ms": model_timing_from_request[
+                "model_complete_ms"
+            ],
             "llm_ms": round(float(turn_timing.get("llm_ms", 0.0)), 2),
             "tool_ms": round(float(turn_timing.get("tool_ms", 0.0)), 2),
             "ttft_ms": round(float(turn_timing.get("ttft_ms", 0.0)), 2),
@@ -2862,6 +3100,18 @@ def _stream_model_route_response(
                 2,
             ),
             "first_text_ms": first_text_ms,
+            "first_speakable_phrase_ms": round(
+                (first_speakable_phrase_at - request_started) * 1000.0,
+                2,
+            )
+            if first_speakable_phrase_at is not None
+            else None,
+            "first_audio_delivered_ms": first_audio_delivered_ms,
+            "eos_to_first_audio_ms": eos_to_first_audio_ms,
+            "tts_phrase_count": phrase_count,
+            "tts_min_words": tts_phrase_config.min_words,
+            "tts_max_words": tts_phrase_config.max_words,
+            "tts_max_phrase_ms": tts_phrase_config.max_phrase_ms,
             "total_backend_ms": round(
                 (time.perf_counter() - request_started) * 1000.0,
                 2,
@@ -2887,6 +3137,10 @@ def _stream_model_route_response(
                 if key in tts_metrics
             },
         }
+        if "first_tts_text_sent_ms" in tts_metrics:
+            stream_timing["phrase_sent_to_google_ms"] = tts_metrics[
+                "first_tts_text_sent_ms"
+            ]
         metadata = {
             "turn_id": stream_turn_id,
             "intent": decision.intent,
@@ -4553,6 +4807,8 @@ def agent_stream(body: MessageRequest):
         completed = False
         tts_cancel_event = Event()
         stream_handle: Any | None = None
+        first_audio_delivered_ms: float | None = None
+        eos_to_first_audio_ms: float | None = None
         try:
             yield from events
             tts_metrics: dict[str, Any] = {}
@@ -4575,6 +4831,21 @@ def agent_stream(body: MessageRequest):
                             break
                         if not audio_chunk:
                             continue
+                        if first_audio_delivered_ms is None:
+                            first_audio_delivered_ms = round(
+                                (time.perf_counter() - request_started) * 1000.0,
+                                2,
+                            )
+                            eos_to_first_audio_ms = _client_eos_elapsed_ms(body)
+                            log_latency_event(
+                                "first_audio_delivered",
+                                session_id=body.session_id,
+                                turn_id=stream_turn_id,
+                                duration_ms=first_audio_delivered_ms,
+                                status="success",
+                                path="stream",
+                                eos_to_first_audio_ms=eos_to_first_audio_ms,
+                            )
                         yield _sse_event({
                             "type": "audio_chunk",
                             "audio_content": base64.b64encode(audio_chunk).decode("ascii"),
@@ -4628,6 +4899,12 @@ def agent_stream(body: MessageRequest):
                 (time.perf_counter() - request_started) * 1000.0,
                 2,
             )
+            timing["first_audio_delivered_ms"] = first_audio_delivered_ms
+            timing["eos_to_first_audio_ms"] = eos_to_first_audio_ms
+            if "first_tts_text_sent_ms" in tts_metrics:
+                timing["phrase_sent_to_google_ms"] = tts_metrics[
+                    "first_tts_text_sent_ms"
+                ]
             metadata["timing"] = timing
             yield _sse_event({"type": "metadata", **metadata})
             yield _sse_event({"type": "done", **metadata})

@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
 """
-tts.py -- Google Cloud Text-to-Speech REST client for the Benefits & Coverage Voice Agent.
+tts.py -- Google Cloud Text-to-Speech clients for the Benefits & Coverage Voice Agent.
 
-Uses the Cloud TTS REST API with a plain API key (no service account / JSON
-credentials).  Responses are raw MP3 bytes so callers can base64-encode them
-for the frontend.
+The compatibility path uses the Cloud TTS REST API with a plain API key (no
+service account / JSON credentials) and returns raw MP3 bytes.  The production
+streaming path uses the official bidirectional Google Cloud client and yields
+audio chunks incrementally.
 
 The small in-process cache below is deliberately allow-listed.  Only exact
 static prompts may be cached; member names, verification values, medical
@@ -80,6 +81,54 @@ STREAMING_AUDIO_ENCODING = "OGG_OPUS"
 STREAMING_AUDIO_MIME_TYPE = 'audio/ogg; codecs="opus"'
 STREAMING_TTS_TIMEOUT_SEC = 30.0
 _STREAMING_CACHE_CHUNK_BYTES = 16 * 1024
+
+# Phrase buffering is part of the Google streaming TTS contract rather than
+# an LLM/provider setting.  Keep the defaults in one place and make them
+# runtime-configurable so latency can be tuned without changing code.
+DEFAULT_TTS_MIN_WORDS = 4
+DEFAULT_TTS_MAX_WORDS = 16
+DEFAULT_TTS_MAX_PHRASE_MS = 250.0
+
+
+@dataclass(frozen=True)
+class TTSPhraseConfig:
+    """Low-latency phrase boundaries used before Google streaming TTS."""
+
+    min_words: int = DEFAULT_TTS_MIN_WORDS
+    max_words: int = DEFAULT_TTS_MAX_WORDS
+    max_phrase_ms: float = DEFAULT_TTS_MAX_PHRASE_MS
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, str(default)).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, str(default)).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def get_tts_phrase_config() -> TTSPhraseConfig:
+    """Read phrase thresholds for the current process/request environment."""
+    min_words = max(1, min(100, _env_int("TTS_MIN_WORDS", DEFAULT_TTS_MIN_WORDS)))
+    max_words = max(
+        min_words,
+        min(200, _env_int("TTS_MAX_WORDS", DEFAULT_TTS_MAX_WORDS)),
+    )
+    max_phrase_ms = max(
+        1.0,
+        min(10_000.0, _env_float("TTS_MAX_PHRASE_MS", DEFAULT_TTS_MAX_PHRASE_MS)),
+    )
+    return TTSPhraseConfig(
+        min_words=min_words,
+        max_words=max_words,
+        max_phrase_ms=max_phrase_ms,
+    )
 
 
 def get_tts_mode() -> str:
