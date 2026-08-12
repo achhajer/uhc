@@ -186,7 +186,7 @@ export default function App() {
             </section>
           </section>
           <aside className="messages-column">
-            <ConversationHistory transcript={transcript} />
+            <ConversationHistory transcript={transcript} onQuickPrompt={sendUtterance} />
           </aside>
         </div>
       </main>
