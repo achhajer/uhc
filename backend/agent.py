@@ -42,6 +42,7 @@ from booking_guard import (
     register_pending_booking,
 )
 from logger import active_session_id
+from session_state import get_session_state, save_session_state
 
 # ---------------------------------------------------------------------------
 # Import verified Phase-2 tool functions -- do NOT rewrite them here.
@@ -195,8 +196,41 @@ def find_innetwork_providers(specialty: str, city: str) -> list:
     return _find_innetwork_providers(specialty, city)
 
 
+def _remember_provider_options(session_id: str | None, providers: list) -> None:
+    """Make provider options visible to later tool calls in the same turn."""
+    if not session_id or not isinstance(providers, list):
+        return
+    safe_options = [
+        {
+            key: provider.get(key)
+            for key in (
+                "provider_id",
+                "name",
+                "specialty",
+                "city",
+                "address",
+                "is_optum",
+            )
+            if key in provider
+        }
+        for provider in providers
+        if isinstance(provider, dict)
+    ]
+    state = get_session_state(session_id)
+    save_session_state(state.model_copy(update={
+        "provider_options": safe_options,
+        "selected_provider_id": None,
+        "selected_provider_name": None,
+        "selected_slot_id": None,
+        "selected_slot_datetime": None,
+        "pending_booking": False,
+        "pending_booking_confirmed": False,
+        "current_step": "choose_provider",
+    }))
+
+
 @tool
-def get_available_slots(provider_id: int, date_range_days: int = 7) -> list:
+def get_available_slots(provider_id: int, date_range_days: int = 7) -> list | dict:
     """
     Get open appointment slots for a provider within the next N days.
 
@@ -208,6 +242,21 @@ def get_available_slots(provider_id: int, date_range_days: int = 7) -> list:
         provider_id: Provider's integer ID (from find_innetwork_providers).
         date_range_days: How many days ahead to search (default 7, max 14).
     """
+    session_id = active_session_id.get()
+    if session_id:
+        state = get_session_state(session_id)
+        if state.selected_provider_id is None:
+            return {
+                "status": "provider_selection_required",
+                "booked": False,
+                "message": "The member must explicitly choose a provider before appointment times can be loaded.",
+            }
+        if int(state.selected_provider_id) != int(provider_id):
+            return {
+                "status": "provider_selection_required",
+                "booked": False,
+                "message": "The requested provider was not explicitly selected by the member.",
+            }
     return _get_available_slots(provider_id, date_range_days)
 
 
@@ -238,6 +287,15 @@ def book_appointment(
     # The HTTP layer handles explicit confirmation deterministically; this
     # wrapper is the second line of defense for any direct LLM tool attempt.
     session_id = active_session_id.get()
+    if session_id:
+        state = get_session_state(session_id)
+        if state.selected_provider_id is None or int(state.selected_provider_id) != int(provider_id):
+            return {
+                "booked": False,
+                "status": "provider_selection_required",
+                "error_code": "PROVIDER_SELECTION_REQUIRED",
+                "message": "The member must explicitly choose this provider before booking.",
+            }
     pending = get_pending_booking(session_id)
 
     if session_id and pending and pending.pending_booking_confirmed:
@@ -292,10 +350,11 @@ NON-NEGOTIABLE:
 
 BOOKING:
 1. If the member names a specialist type directly, use that specialty in find_innetwork_providers without calling match_specialist. Canonical mappings: orthopaedic/orthopedic/bone doctor=Orthopedics, cardiologist/heart doctor=Cardiology, dermatologist/skin doctor=Dermatology, neurologist/nerve doctor=Neurology, GP/primary care/family doctor=General Practice, neurosurgeon=Neurosurgery.
-2. Booking sequence: find_innetwork_providers → present providers (Optum first) → member chooses → get_available_slots → present 3-5 slots → member chooses → confirm details → book_appointment → confirm appointment_id and datetime in plain text.
-3. If the provider list is empty for the member's city, try nearby cities. If still empty, tell the member and offer a live representative.
-4. Do not call match_specialist more than once per booking request.
-5. Do not re-ask for symptoms once a specialty is identified.
+2. Booking sequence: find_innetwork_providers → present providers (Optum first) → STOP and wait for the member to explicitly choose a provider by name or number → get_available_slots → present 3-5 slots → member chooses → confirm details → book_appointment → confirm appointment_id and datetime in plain text.
+3. Never choose the first provider, Robert Chen, an Optum provider, or any other provider on the member's behalf. Never call get_available_slots or book_appointment until the member has explicitly chosen a provider.
+4. If the provider list is empty for the member's city, try nearby cities. If still empty, tell the member and offer a live representative.
+5. Do not call match_specialist more than once per booking request.
+6. Do not re-ask for symptoms once a specialty is identified.
 
 PROCEDURES AND COVERAGE:
 1. Resolve ordinary procedure language before check_coverage or estimate_cost.

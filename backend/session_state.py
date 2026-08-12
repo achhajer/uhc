@@ -11,7 +11,7 @@ from collections.abc import Mapping
 from threading import RLock
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 CURRENT_STEPS = (
@@ -43,6 +43,7 @@ class AgentSessionState(BaseModel):
 
     selected_provider_id: int | None = None
     selected_provider_name: str | None = None
+    provider_options: list[dict[str, Any]] = Field(default_factory=list)
     selected_slot_id: int | None = None
     selected_slot_datetime: str | None = None
 
@@ -204,14 +205,37 @@ def apply_turn_result(
 
         if tool_name == "find_innetwork_providers":
             updated.city = args.get("city") or updated.city
-            if isinstance(result, list) and len(result) == 1:
-                provider = result[0]
-                updated.selected_provider_id = provider.get("provider_id")
-                updated.selected_provider_name = provider.get("name")
+            if isinstance(result, list):
+                # Search results are choices, never an implicit selection.
+                # Keep only display-safe provider fields in persisted state.
+                updated.provider_options = [
+                    {
+                        key: provider.get(key)
+                        for key in (
+                            "provider_id",
+                            "name",
+                            "specialty",
+                            "city",
+                            "address",
+                            "is_optum",
+                        )
+                        if key in provider
+                    }
+                    for provider in result
+                    if isinstance(provider, Mapping)
+                ]
+                updated.selected_provider_id = None
+                updated.selected_provider_name = None
+                updated.selected_slot_id = None
+                updated.selected_slot_datetime = None
+                updated.pending_booking = False
+                updated.pending_booking_confirmed = False
             updated.current_step = "choose_provider"
 
-        if tool_name == "get_available_slots":
+        if tool_name == "get_available_slots" and isinstance(result, list):
+            updated.provider_options = []
             updated.selected_provider_id = args.get("provider_id") or updated.selected_provider_id
+            updated.selected_provider_name = args.get("provider_name") or updated.selected_provider_name
             updated.current_step = "pick_time"
 
         if tool_name in {"check_coverage", "estimate_cost"}:

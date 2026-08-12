@@ -7,6 +7,9 @@ export default function VoiceControls({
   supported,
   liveTranscript,
   speechError,
+  textValue,
+  onTextChange,
+  onTextSubmit,
   onStartListening,
   onStopListening,
 }) {
@@ -48,6 +51,18 @@ export default function VoiceControls({
 
       {speechError && <p className="inline-error" role="status">{speechError}</p>}
       {!supported && <p className="inline-error" role="status">Voice recognition is unavailable in this browser. Please open the assistant in a supported browser.</p>}
+
+      <form className="text-composer" onSubmit={onTextSubmit}>
+        <label htmlFor="message-input" className="sr-only">Type a message</label>
+        <input
+          id="message-input"
+          value={textValue}
+          onChange={(event) => onTextChange(event.target.value)}
+          placeholder="Type a question instead…"
+          disabled={isListening || isProcessing}
+        />
+        <button type="submit" className="primary-button" disabled={!textValue.trim() || isListening || isProcessing}>Send</button>
+      </form>
     </section>
   );
 }

@@ -47,6 +47,7 @@ function pendingFromResponse(data) {
 export default function App() {
   const [sessionId] = useState(newSessionId);
   const [transcript, setTranscript] = useState([]);
+  const [textValue, setTextValue] = useState('');
   const [member, setMember] = useState(null);
   const [structuredData, setStructuredData] = useState(null);
   const [pendingBooking, setPendingBooking] = useState(null);
@@ -99,6 +100,14 @@ export default function App() {
   // A completed voice transcript is submitted immediately. There is no
   // transcript approval step, including for the final spoken "yes".
   const speech = useSpeechRecognition({ onFinalTranscript: sendUtterance, onBargeIn: cancel });
+
+  const handleTextSubmit = (event) => {
+    event.preventDefault();
+    const message = textValue.trim();
+    if (!message) return;
+    setTextValue('');
+    sendUtterance(message);
+  };
 
   const runAction = useCallback(async (action) => {
     if (actionBusy) return;
@@ -157,6 +166,9 @@ export default function App() {
               supported={speech.supported}
               liveTranscript={speech.liveTranscript}
               speechError={speech.error}
+              textValue={textValue}
+              onTextChange={setTextValue}
+              onTextSubmit={handleTextSubmit}
               onStartListening={speech.start}
               onStopListening={speech.stop}
             />

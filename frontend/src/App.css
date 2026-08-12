@@ -79,6 +79,8 @@ button:focus-visible, input:focus-visible { outline: 3px solid rgba(24, 166, 189
 .live-transcript { padding: 12px 14px; border: 1px solid #bde9e5; border-radius: 13px; background: #f1fbfa; }
 .live-transcript p { margin-top: 4px; color: var(--navy); font-size: 0.94rem; font-style: italic; }
 .inline-error { margin: 11px 0; color: var(--danger); font-size: 0.8rem; }
+.text-composer { display: flex; gap: 9px; margin-top: 14px; }
+.text-composer input { min-width: 0; flex: 1; padding: 12px 14px; border: 1px solid var(--line); border-radius: 11px; color: var(--ink); background: #fbfcfe; }
 .primary-button, .secondary-button, .text-button, .icon-button { border: 0; border-radius: 10px; font-weight: 800; transition: transform 0.2s ease, box-shadow 0.2s ease, background 0.2s ease; }
 .primary-button, .secondary-button { padding: 10px 15px; font-size: 0.82rem; }
 .primary-button { color: #fff; background: var(--blue); box-shadow: 0 4px 10px rgba(23,105,224,0.16); }
@@ -183,6 +185,8 @@ button:focus-visible, input:focus-visible { outline: 3px solid rgba(24, 166, 189
   .brand-mark { width: 46px; height: 46px; border-radius: 13px; font-size: 0.9rem; }
   .brand-copy h1 { font-size: 1.2rem; }
   .brand-copy > p:last-child { font-size: 0.76rem; }
+  .text-composer { align-items: stretch; flex-direction: column; }
+  .text-composer .primary-button { width: 100%; }
   .voice-stage { justify-content: flex-start; gap: 12px; }
   .mic-button { width: 64px; height: 64px; border-width: 5px; }
 }

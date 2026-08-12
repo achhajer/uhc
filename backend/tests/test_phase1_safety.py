@@ -242,6 +242,14 @@ def test_booking_guard_requires_pending_and_explicit_confirmation():
 
 
 def test_agent_tool_attempt_only_creates_pending_booking():
+    save_session_state(AgentSessionState(
+        session_id="agent-booking-test",
+        authenticated=True,
+        member_id=1,
+        selected_provider_id=2,
+        selected_provider_name="Dr. Test",
+        current_step="pick_time",
+    ))
     token = logger.active_session_id.set("agent-booking-test")
     try:
         result = agent.book_appointment.invoke(

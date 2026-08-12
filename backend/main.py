@@ -54,7 +54,7 @@ from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
 from supabase import create_client, Client
 
 # Reuse the compiled graph and config helper from Phase 3/4.5b
-from agent import graph, get_graph, get_config
+from agent import graph, get_graph, get_config, _remember_provider_options
 from tts import synthesize_speech
 
 # ---------------------------------------------------------------------------
@@ -98,6 +98,7 @@ from tools import (
 from procedure_resolver import describe_procedure_code
 from errors import error_from_http_detail, error_payload
 from intent_router import IntentDecision, current_step_for_intent, route_intent
+from provider_selection import mentions_provider_choice, resolve_provider_choice
 from session_state import (
     AgentSessionState,
     apply_turn_result,
@@ -134,6 +135,38 @@ _STRUCTURED_PRIORITY = [
     "estimate_cost",           # cost breakdown
     "check_coverage",          # coverage card
 ]
+
+
+def _provider_selection_prompt(providers: list[dict[str, Any]]) -> str:
+    """Ask for an explicit provider choice without selecting one implicitly."""
+    if len(providers) == 1:
+        return f"I found {providers[0].get('name', 'one in-network provider')}. Please say the provider's name if you want to continue."
+    names = ", ".join(
+        f"{index}. {provider.get('name', 'Provider')}"
+        for index, provider in enumerate(providers[:5], start=1)
+    )
+    return f"I found these in-network providers: {names}. Which provider would you like to continue with?"
+
+
+def _provider_options_from_results(tool_results: list[dict]) -> list[dict[str, Any]]:
+    """Return the latest provider search result when it still needs a choice."""
+    for item in reversed(tool_results):
+        if item.get("tool") != "find_innetwork_providers":
+            continue
+        result = item.get("result")
+        if isinstance(result, list) and result:
+            return [dict(provider) for provider in result if isinstance(provider, dict)]
+    return []
+
+
+def _provider_choice_required(
+    state: AgentSessionState,
+    tool_results: list[dict],
+) -> list[dict[str, Any]]:
+    """Return provider options when a model tried to advance without consent."""
+    providers = _provider_options_from_results(tool_results)
+    current_state = get_session_state(state.session_id)
+    return providers if providers and current_state.selected_provider_id is None else []
 
 # ---------------------------------------------------------------------------
 # FastAPI app + CORS
@@ -316,6 +349,7 @@ def _public_session_state(state: AgentSessionState) -> dict[str, Any]:
         "city": state.city,
         "selected_provider_id": state.selected_provider_id,
         "selected_provider_name": state.selected_provider_name,
+        "provider_options": state.provider_options,
         "selected_slot_id": state.selected_slot_id,
         "selected_slot_datetime": state.selected_slot_datetime,
         "coverage_checked": state.coverage_checked,
@@ -327,23 +361,19 @@ def _ui_actions_for(state: AgentSessionState) -> list[dict[str, str]]:
     if not state.authenticated:
         return []
     if state.pending_booking:
-        actions = [
-            {"type": "confirm_booking", "label": "Confirm appointment"},
-            {"type": "change_time", "label": "Choose another time"},
-        ]
-        if not state.coverage_checked:
-            actions.insert(0, {"type": "check_coverage", "label": "Check coverage first"})
-        return actions
+        # Final booking confirmation is voice/text-only: the member must say
+        # an allow-listed affirmative such as "yes". No clickable confirm
+        # affordance is exposed.
+        return []
     if state.current_step == "coverage":
         return [
             {"type": "check_cost", "label": "Estimate my cost"},
             {"type": "find_provider", "label": "Find in-network doctors"},
         ]
     if state.current_step == "choose_provider":
-        return [{"type": "check_slots", "label": "See available times"}]
+        # Provider cards/names are the only valid way to advance this step.
+        return []
     if state.current_step == "pick_time":
-        if state.selected_slot_id is not None:
-            return [{"type": "confirm_booking", "label": "Confirm appointment"}]
         return []
     if state.current_step == "understand_need":
         return [{"type": "check_coverage", "label": "Check coverage"}]
@@ -583,6 +613,9 @@ def _run_agent_turn(
                                 result_data = json.loads(msg.content)
                             except (json.JSONDecodeError, TypeError):
                                 result_data = msg.content
+
+                            if msg.name == "find_innetwork_providers":
+                                _remember_provider_options(session_id, result_data)
 
                             call_meta = pending_calls.pop(msg.tool_call_id, {})
                             tool_results.append({
@@ -837,6 +870,9 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
         procedure_code: str | None = None
         direct_clarification = False
         direct_handoff = decision.intent == "live_agent"
+        direct_provider_selection: dict[str, Any] | None = None
+        direct_provider_clarification = False
+        provider_options_for_response: list[dict[str, Any]] = []
         if direct_handoff:
             pre_turn_results.append({
                 "tool": "live_agent",
@@ -870,9 +906,65 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
                     data={"session_id": body.session_id, "reason": procedure_resolution.get("reason")},
                 )
 
+        if (
+            routing_state.authenticated
+            and not direct_handoff
+            and routing_state.current_step == "choose_provider"
+            and routing_state.provider_options
+        ):
+            direct_provider_selection = resolve_provider_choice(
+                body.text, routing_state.provider_options
+            )
+            if direct_provider_selection is None and (
+                decision.intent in {"booking_request", "slot_search", "provider_search"}
+                or mentions_provider_choice(body.text)
+            ):
+                direct_provider_clarification = True
+                provider_options_for_response = [
+                    dict(provider) for provider in routing_state.provider_options
+                ]
+
         # P0 transaction guard: explicit confirmation is handled without an
         # LLM interpretation and calls the existing DB tool exactly once.
-        if direct_clarification:
+        if direct_provider_selection is not None:
+            provider, slots, _updated = _select_provider_and_slots(
+                body.session_id,
+                db_pk,
+                routing_state,
+                int(direct_provider_selection["provider_id"]),
+            )
+            reply_text = f"I selected {provider['name']}. Choose an available appointment time."
+            tool_results = [{
+                "tool": "get_available_slots",
+                "args": {
+                    "provider_id": provider["provider_id"],
+                    "provider_name": provider["name"],
+                },
+                "result": slots,
+            }]
+            decision = IntentDecision(
+                "slot_search", 1.0, reason="explicit provider choice"
+            )
+            response_intent = "slot_search"
+            turn_timing = {"llm_ms": 0.0, "tool_ms": 0.0}
+            agent_turn_ms = 0.0
+        elif direct_provider_clarification:
+            reply_text = _provider_selection_prompt(provider_options_for_response)
+            tool_results = [{
+                "tool": "find_innetwork_providers",
+                "args": {
+                    "specialty": routing_state.specialty,
+                    "city": routing_state.city,
+                },
+                "result": provider_options_for_response,
+            }]
+            decision = IntentDecision(
+                "provider_search", 1.0, reason="provider choice required"
+            )
+            response_intent = "provider_search"
+            turn_timing = {"llm_ms": 0.0, "tool_ms": 0.0}
+            agent_turn_ms = 0.0
+        elif direct_clarification:
             if procedure_resolution.get("ambiguous"):
                 reply_text = (
                     "I can check that. Which part of the body is the MRI for?"
@@ -938,6 +1030,47 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
                 body.session_id,
                 procedure_code=procedure_code,
             )
+            provider_options_from_turn = _provider_options_from_results(agent_tool_results)
+            same_turn_provider = resolve_provider_choice(
+                body.text, provider_options_from_turn
+            )
+            if same_turn_provider is not None:
+                provider, slots, _updated = _select_provider_and_slots(
+                    body.session_id,
+                    db_pk,
+                    routing_state,
+                    int(same_turn_provider["provider_id"]),
+                )
+                reply_text = f"I selected {provider['name']}. Choose an available appointment time."
+                agent_tool_results = [
+                    item for item in agent_tool_results
+                    if item.get("tool") == "find_innetwork_providers"
+                ] + [{
+                    "tool": "get_available_slots",
+                    "args": {
+                        "provider_id": provider["provider_id"],
+                        "provider_name": provider["name"],
+                    },
+                    "result": slots,
+                }]
+                decision = IntentDecision(
+                    "slot_search", 1.0, reason="explicit provider choice"
+                )
+                response_intent = "slot_search"
+                provider_options_for_response = []
+            else:
+                provider_options_for_response = _provider_choice_required(
+                    routing_state, agent_tool_results
+                )
+            if provider_options_for_response:
+                # A model may try to continue from a provider list in the same
+                # turn. The application owns this boundary and replaces that
+                # response with an explicit choice prompt.
+                reply_text = _provider_selection_prompt(provider_options_for_response)
+                decision = IntentDecision(
+                    "provider_search", 1.0, reason="provider choice required"
+                )
+                response_intent = "provider_search"
             tool_results = pre_turn_results + agent_tool_results
             agent_turn_ms = (time.perf_counter() - t0_agent) * 1000.0
 
@@ -967,7 +1100,11 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
                 log.info("Cloud TTS unavailable (%.1fms) — frontend will use browser TTS", tts_ms)
 
         # 4. Pick best structured_data for frontend card rendering
-        structured_data = _pick_structured_data(tool_results)
+        structured_data = (
+            {"type": "find_innetwork_providers", "data": provider_options_for_response}
+            if provider_options_for_response
+            else _pick_structured_data(tool_results)
+        )
 
         total_duration_ms = (time.perf_counter() - t_start) * 1000.0
 
@@ -1102,6 +1239,9 @@ def agent_stream(body: MessageRequest):
             procedure_code: str | None = None
             direct_clarification = False
             direct_handoff = decision.intent == "live_agent"
+            direct_provider_selection: dict[str, Any] | None = None
+            direct_provider_clarification = False
+            provider_options_for_response: list[dict[str, Any]] = []
             if direct_handoff:
                 pre_turn_results.append({
                     "tool": "live_agent",
@@ -1123,7 +1263,57 @@ def agent_stream(body: MessageRequest):
                 else:
                     direct_clarification = True
 
-            if direct_clarification:
+            if (
+                routing_state.authenticated
+                and not direct_handoff
+                and routing_state.current_step == "choose_provider"
+                and routing_state.provider_options
+            ):
+                direct_provider_selection = resolve_provider_choice(
+                    body.text, routing_state.provider_options
+                )
+                if direct_provider_selection is None and (
+                    decision.intent in {"booking_request", "slot_search", "provider_search"}
+                    or mentions_provider_choice(body.text)
+                ):
+                    direct_provider_clarification = True
+                    provider_options_for_response = [
+                        dict(provider) for provider in routing_state.provider_options
+                    ]
+
+            if direct_provider_selection is not None:
+                provider, slots, _updated = _select_provider_and_slots(
+                    body.session_id,
+                    db_pk,
+                    routing_state,
+                    int(direct_provider_selection["provider_id"]),
+                )
+                reply_text = f"I selected {provider['name']}. Choose an available appointment time."
+                tool_results = [{
+                    "tool": "get_available_slots",
+                    "args": {
+                        "provider_id": provider["provider_id"],
+                        "provider_name": provider["name"],
+                    },
+                    "result": slots,
+                }]
+                decision = IntentDecision(
+                    "slot_search", 1.0, reason="explicit provider choice"
+                )
+            elif direct_provider_clarification:
+                reply_text = _provider_selection_prompt(provider_options_for_response)
+                tool_results = [{
+                    "tool": "find_innetwork_providers",
+                    "args": {
+                        "specialty": routing_state.specialty,
+                        "city": routing_state.city,
+                    },
+                    "result": provider_options_for_response,
+                }]
+                decision = IntentDecision(
+                    "provider_search", 1.0, reason="provider choice required"
+                )
+            elif direct_clarification:
                 if procedure_resolution.get("ambiguous"):
                     reply_text = (
                         "I can check that. Which part of the body is the MRI for?"
@@ -1183,8 +1373,47 @@ def agent_stream(body: MessageRequest):
                     body.session_id,
                     procedure_code=procedure_code,
                 )
+                provider_options_from_turn = _provider_options_from_results(agent_tool_results)
+                same_turn_provider = resolve_provider_choice(
+                    body.text, provider_options_from_turn
+                )
+                if same_turn_provider is not None:
+                    provider, slots, _updated = _select_provider_and_slots(
+                        body.session_id,
+                        db_pk,
+                        routing_state,
+                        int(same_turn_provider["provider_id"]),
+                    )
+                    reply_text = f"I selected {provider['name']}. Choose an available appointment time."
+                    agent_tool_results = [
+                        item for item in agent_tool_results
+                        if item.get("tool") == "find_innetwork_providers"
+                    ] + [{
+                        "tool": "get_available_slots",
+                        "args": {
+                            "provider_id": provider["provider_id"],
+                            "provider_name": provider["name"],
+                        },
+                        "result": slots,
+                    }]
+                    decision = IntentDecision(
+                        "slot_search", 1.0, reason="explicit provider choice"
+                    )
+                else:
+                    provider_options_for_response = _provider_choice_required(
+                        routing_state, agent_tool_results
+                    )
+                if provider_options_for_response:
+                    reply_text = _provider_selection_prompt(provider_options_for_response)
+                    decision = IntentDecision(
+                        "provider_search", 1.0, reason="provider choice required"
+                    )
                 tool_results = pre_turn_results + agent_tool_results
-            structured_data = _pick_structured_data(tool_results)
+            structured_data = (
+                {"type": "find_innetwork_providers", "data": provider_options_for_response}
+                if provider_options_for_response
+                else _pick_structured_data(tool_results)
+            )
             _update_auth_stage(
                 body.session_id,
                 body.text,
@@ -1254,65 +1483,92 @@ def _persist_action_state(db_pk: int, state: AgentSessionState) -> AgentSessionS
     return saved
 
 
+def _select_provider_and_slots(
+    session_id: str,
+    db_pk: int,
+    state: AgentSessionState,
+    provider_id: int,
+) -> tuple[dict[str, Any], list[dict[str, Any]], AgentSessionState]:
+    """Apply an explicit provider selection and load its current slots."""
+    offered_provider_ids = {
+        int(option["provider_id"])
+        for option in state.provider_options
+        if option.get("provider_id") is not None
+    }
+    if offered_provider_ids and int(provider_id) not in offered_provider_ids:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "PROVIDER_NOT_FOUND",
+                "message": "Please choose one of the providers shown in the list.",
+            },
+        )
+    try:
+        provider = _get_provider(provider_id)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "PROVIDER_NOT_FOUND", "message": "That provider is no longer available."},
+        ) from exc
+
+    if not provider.get("in_network", False):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "PROVIDER_NOT_FOUND",
+                "message": "Please choose an in-network provider for this booking flow.",
+            },
+        )
+
+    try:
+        slots = _get_available_slots(provider_id)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "DATABASE_ERROR", "message": "I could not load appointment times."},
+        ) from exc
+    if not slots:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "NO_SLOTS_AVAILABLE", "message": "There are no current appointment times for that provider."},
+        )
+
+    existing_pending = get_pending_booking(session_id)
+    if existing_pending:
+        clear_pending_booking(session_id)
+
+    updated = state.model_copy(update={
+        "provider_options": [],
+        "selected_provider_id": provider["provider_id"],
+        "selected_provider_name": provider["name"],
+        "selected_slot_id": None,
+        "selected_slot_datetime": None,
+        "pending_booking": False,
+        "pending_booking_confirmed": False,
+        "current_intent": "slot_search",
+        "current_step": "pick_time",
+        "last_tool_name": "get_available_slots",
+    })
+    updated = _persist_action_state(db_pk, updated)
+
+    log_analytics_event(
+        event_type="provider_selected",
+        data={"session_id": session_id, "provider_id": provider["provider_id"]},
+    )
+    log_analytics_event(
+        event_type="slot_search_completed",
+        data={"session_id": session_id, "provider_id": provider["provider_id"], "slot_count": len(slots)},
+    )
+    return provider, slots, updated
+
+
 @app.post("/agent/action/select-provider", response_model=MessageResponse)
 def select_provider_action(body: ProviderActionRequest):
     """Select a provider card and return fresh appointment slots without an LLM."""
     with _action_context(body.session_id) as turn_id:
         db_pk, state = _require_action_state(body.session_id)
-        try:
-            provider = _get_provider(body.provider_id)
-        except Exception as exc:
-            raise HTTPException(
-                status_code=404,
-                detail={"code": "PROVIDER_NOT_FOUND", "message": "That provider is no longer available."},
-            ) from exc
-
-        if not provider.get("in_network", False):
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "code": "PROVIDER_NOT_FOUND",
-                    "message": "Please choose an in-network provider for this booking flow.",
-                },
-            )
-
-        try:
-            slots = _get_available_slots(body.provider_id)
-        except Exception as exc:
-            raise HTTPException(
-                status_code=503,
-                detail={"code": "DATABASE_ERROR", "message": "I could not load appointment times."},
-            ) from exc
-        if not slots:
-            raise HTTPException(
-                status_code=404,
-                detail={"code": "NO_SLOTS_AVAILABLE", "message": "There are no current appointment times for that provider."},
-            )
-
-        existing_pending = get_pending_booking(body.session_id)
-        if existing_pending:
-            clear_pending_booking(body.session_id)
-
-        updated = state.model_copy(update={
-            "selected_provider_id": provider["provider_id"],
-            "selected_provider_name": provider["name"],
-            "selected_slot_id": None,
-            "selected_slot_datetime": None,
-            "pending_booking": False,
-            "pending_booking_confirmed": False,
-            "current_intent": "slot_search",
-            "current_step": "pick_time",
-            "last_tool_name": "get_available_slots",
-        })
-        updated = _persist_action_state(db_pk, updated)
-
-        log_analytics_event(
-            event_type="provider_selected",
-            data={"session_id": body.session_id, "provider_id": provider["provider_id"]},
-        )
-        log_analytics_event(
-            event_type="slot_search_completed",
-            data={"session_id": body.session_id, "provider_id": provider["provider_id"], "slot_count": len(slots)},
+        provider, slots, updated = _select_provider_and_slots(
+            body.session_id, db_pk, state, body.provider_id
         )
 
         return MessageResponse(
