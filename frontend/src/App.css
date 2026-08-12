@@ -46,7 +46,7 @@ button:focus-visible, input:focus-visible { outline: 3px solid rgba(24, 166, 189
 .conversation-column { grid-template-rows: auto minmax(0, 1fr); }
 .benefits-column { grid-template-rows: minmax(0, 1fr) auto; overflow: hidden; }
 .benefits-content { min-height: 0; overflow-y: auto; padding-right: 2px; }
-.messages-column { grid-template-rows: minmax(0, 1fr); overflow: hidden; }
+.messages-column { grid-template-rows: auto; align-content: start; overflow-y: auto; padding-right: 2px; }
 .context-empty { min-height: 100%; display: grid; align-content: center; padding: 18px 20px; border: 1px solid var(--line); border-radius: var(--radius); background: linear-gradient(145deg, #ffffff, #f2f7ff); box-shadow: var(--shadow-soft); }
 .context-empty h2 { max-width: none; margin-top: 4px; color: var(--ink); font-size: clamp(1.15rem, 2vw, 1.5rem); letter-spacing: -0.035em; }
 .context-empty p { max-width: none; margin-top: 7px; color: var(--ink-soft); font-size: 0.8rem; line-height: 1.45; }
@@ -149,9 +149,11 @@ button:focus-visible, input:focus-visible { outline: 3px solid rgba(24, 166, 189
 
 .history-card { min-height: 0; padding: 20px; display: grid; grid-template-rows: auto minmax(0, 1fr); overflow: hidden; }
 .chat-history { min-height: 0; display: grid; align-content: start; gap: 11px; margin-top: 15px; padding-right: 3px; overflow-y: auto; }
-.messages-column .history-card { height: 100%; }
-.messages-column .chat-history { gap: 8px; margin-top: 12px; }
-.messages-column .chat-bubble { max-width: 90%; padding: 9px 12px; }
+.messages-column .history-card { height: auto; max-height: 100%; padding: 16px; }
+.messages-column .chat-history { gap: 6px; margin-top: 10px; }
+.messages-column .chat-bubble { max-width: 90%; padding: 8px 10px; }
+.messages-column .message-label { margin-bottom: 2px; font-size: 0.62rem; }
+.messages-column .chat-bubble p { font-size: 0.82rem; line-height: 1.4; }
 .chat-bubble { max-width: 84%; padding: 11px 13px; border-radius: 14px; }
 .chat-bubble.user { justify-self: end; color: #fff; background: var(--navy); border-bottom-right-radius: 4px; }
 .chat-bubble.assistant { justify-self: start; border: 1px solid var(--line); color: var(--ink); background: #f7f9fc; border-bottom-left-radius: 4px; }
