@@ -11,6 +11,11 @@ import re
 from dataclasses import dataclass
 
 from booking_guard import is_explicit_booking_confirmation
+from insurance_faq import (
+    GENERAL_INSURANCE_FAQ,
+    MEMBER_BENEFITS,
+    classify_insurance_question,
+)
 from safety import detect_emergency
 from session_state import AgentSessionState
 
@@ -28,8 +33,24 @@ INTENTS = (
     "booking_change",
     "live_agent",
     "insurance_explanation",
+    GENERAL_INSURANCE_FAQ,
+    MEMBER_BENEFITS,
     "general_help",
 )
+
+
+ROUTING_CATEGORIES = {
+    GENERAL_INSURANCE_FAQ: "GENERAL_INSURANCE_FAQ",
+    MEMBER_BENEFITS: "MEMBER_BENEFITS",
+    "coverage_check": "COVERAGE_RAG",
+    "cost_estimate": "MEMBER_BENEFITS",
+    "insurance_explanation": "COVERAGE_RAG",
+    "provider_search": "PROVIDER_SEARCH",
+    "slot_search": "APPOINTMENT_AVAILABILITY",
+    "booking_request": "BOOK_APPOINTMENT",
+    "booking_confirmation": "BOOK_APPOINTMENT",
+    "booking_change": "BOOK_APPOINTMENT",
+}
 
 
 @dataclass(frozen=True)
@@ -89,6 +110,17 @@ def _decision(intent: str, confidence: float, reason: str) -> IntentDecision:
     return IntentDecision(intent=intent, confidence=confidence, reason=reason)
 
 
+def routing_category_for_intent(intent: str, *, rag_used: bool = False) -> str:
+    """Return the stable internal category used by development analytics."""
+    if rag_used and intent in {
+        "coverage_check",
+        "cost_estimate",
+        "insurance_explanation",
+    }:
+        return "COVERAGE_RAG"
+    return ROUTING_CATEGORIES.get(intent, intent.upper())
+
+
 def route_intent(text: str, state: AgentSessionState) -> IntentDecision:
     """Route one turn using safety, pending state, and deterministic rules."""
     normalized = _normalize(text)
@@ -120,6 +152,30 @@ def route_intent(text: str, state: AgentSessionState) -> IntentDecision:
         ("cancel", "change that time", "different time", "another time", "change appointment"),
     ):
         return _decision("booking_change", 0.99, "pending booking change phrase")
+
+    faq_question = classify_insurance_question(
+        text,
+        last_concept=getattr(state, "last_insurance_faq_concept", None),
+    )
+    if faq_question is not None:
+        if faq_question.intent == GENERAL_INSURANCE_FAQ:
+            return _decision(
+                GENERAL_INSURANCE_FAQ,
+                0.99,
+                "generic insurance terminology question",
+            )
+        if faq_question.intent == MEMBER_BENEFITS:
+            if not state.authenticated:
+                return _decision(
+                    "auth",
+                    1.0,
+                    "member-specific insurance question requires authentication",
+                )
+            return _decision(
+                MEMBER_BENEFITS,
+                0.99,
+                "member-specific insurance benefits question",
+            )
 
     if not state.authenticated:
         return _decision("auth", 1.0, "member is not authenticated")
@@ -160,6 +216,7 @@ def route_intent(text: str, state: AgentSessionState) -> IntentDecision:
         normalized,
         (
             "covered",
+            "cover",
             "coverage",
             "does my plan cover",
             "insurance cover",
@@ -236,8 +293,10 @@ def current_step_for_intent(
         return "emergency"
     if not state.authenticated and intent == "auth":
         return "verify"
-    if intent in {"coverage_check", "cost_estimate", "insurance_explanation"}:
+    if intent in {"coverage_check", "cost_estimate", "insurance_explanation", MEMBER_BENEFITS}:
         return "coverage"
+    if intent == GENERAL_INSURANCE_FAQ:
+        return "understand_need"
     if intent in {"provider_search", "live_agent"}:
         return "choose_provider" if intent == "provider_search" else "understand_need"
     if intent == "slot_search":

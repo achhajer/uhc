@@ -12,6 +12,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+from insurance_faq import GENERAL_INSURANCE_FAQ, MEMBER_BENEFITS
 from safety import detect_emergency
 
 
@@ -47,6 +48,7 @@ _COST_TERMS = (
 
 _COVERAGE_TERMS = (
     "covered",
+    "cover",
     "coverage",
     "does my plan cover",
     "does insurance cover",
@@ -264,6 +266,8 @@ def classify_rag_need(
         return RagRoute(False, STRUCTURED_ONLY, "emergency_safety")
     if not authenticated:
         return RagRoute(False, STRUCTURED_ONLY, "authentication_required")
+    if intent in {GENERAL_INSURANCE_FAQ, MEMBER_BENEFITS}:
+        return RagRoute(False, STRUCTURED_ONLY, f"{intent}_fast_path")
     if intent in _TRANSACTIONAL_INTENTS:
         return RagRoute(False, STRUCTURED_ONLY, f"{intent}_fast_path")
     if pending_booking and _matches(normalized, _BOOKING_TERMS):

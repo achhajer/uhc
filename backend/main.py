@@ -146,11 +146,19 @@ from procedure_resolver import (
     describe_procedure_code,
 )
 from errors import error_from_http_detail, error_payload
+from insurance_faq import (
+    GENERAL_INSURANCE_FAQ,
+    MEMBER_BENEFITS,
+    answer_general_insurance_question,
+    answer_member_insurance_question,
+    classify_insurance_question,
+)
 from intent_router import (
     IntentDecision,
     current_step_for_intent,
     is_simple_greeting,
     route_intent,
+    routing_category_for_intent,
 )
 from provider_selection import mentions_provider_choice, resolve_provider_choice
 from session_state import (
@@ -1086,6 +1094,66 @@ def _run_structured_benefit_turn(
     )
 
 
+def _run_member_insurance_turn(
+    session_id: str,
+    text: str,
+    faq_question: Any | None = None,
+) -> tuple[str, list[dict[str, Any]], dict[str, float]]:
+    """Answer personal terminology questions from the existing member tool."""
+    started = time.perf_counter()
+    question = faq_question or classify_insurance_question(text)
+    if question is None or question.intent != MEMBER_BENEFITS:
+        return (
+            "I could not identify the member benefit you want me to check.",
+            [],
+            {"llm_ms": 0.0, "ttft_ms": 0.0, "tool_ms": 0.0},
+        )
+
+    state = get_session_state(session_id)
+    member_id = _session_member_id.get(session_id) or state.member_id
+    if member_id is None:
+        return (
+            "I could not verify your member details, so I do not want to guess. Please try again.",
+            [],
+            {"llm_ms": 0.0, "ttft_ms": 0.0, "tool_ms": 0.0},
+        )
+
+    tool_results: list[dict[str, Any]] = []
+    try:
+        profile = _get_member_profile(int(member_id))
+        tool_results.append(
+            {
+                "tool": "get_member_profile",
+                "args": {"member_id": int(member_id)},
+                "result": profile,
+            }
+        )
+        reply = answer_member_insurance_question(question, profile)
+    except Exception:
+        log.exception("Member insurance FAQ lookup failed")
+        tool_results.append(
+            {
+                "tool": "get_member_profile",
+                "args": {"member_id": int(member_id)},
+                "result": {"status": "unavailable"},
+            }
+        )
+        reply = (
+            f"{answer_general_insurance_question(question)} "
+            "I could not retrieve your current member benefits right now, so I do not want to guess."
+        )
+
+    return (
+        reply,
+        tool_results,
+        {
+            "llm_ms": 0.0,
+            "ttft_ms": 0.0,
+            "tool_ms": (time.perf_counter() - started) * 1000.0,
+        },
+    )
+
+
 _PROVIDER_SPECIALTY_ALIASES: tuple[tuple[str, str], ...] = (
     ("orthopaedic", "Orthopedics"),
     ("orthopedic", "Orthopedics"),
@@ -1583,6 +1651,7 @@ def _sync_state_after_turn(
     decision: IntentDecision,
     user_text: str,
     tool_results: list[dict],
+    faq_concept: str | None = None,
 ) -> AgentSessionState:
     """Apply tool outcomes and persist the resulting current-step state."""
     pending = get_pending_booking(state.session_id)
@@ -1593,6 +1662,7 @@ def _sync_state_after_turn(
         user_text=user_text,
         tool_results=tool_results,
         pending_booking=pending.as_dict() if pending else None,
+        faq_concept=faq_concept,
     )
     if updated.authenticated and updated.member_id is not None:
         _session_member_id[updated.session_id] = updated.member_id
@@ -4293,10 +4363,18 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
             path="message",
         )
         decision = route_intent(body.text, routing_state)
+        faq_question = classify_insurance_question(
+            body.text,
+            last_concept=getattr(routing_state, "last_insurance_faq_concept", None),
+        )
         rag_route = classify_rag_need(
             body.text,
             routing_state,
             current_intent=decision.intent,
+        )
+        routing_category = routing_category_for_intent(
+            decision.intent,
+            rag_used=rag_route.use_rag,
         )
         routing_ms = round((time.perf_counter() - routing_started) * 1000.0, 2)
         log_latency_event(
@@ -4307,11 +4385,16 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
             path="message",
             intent=decision.intent,
             rag_mode=rag_route.mode,
+            routing_category=routing_category,
         )
         response_intent: str | None = decision.intent
         log_analytics_event(
             event_type="intent_classified",
-            data={"session_id": body.session_id, "intent": decision.intent},
+            data={
+                "session_id": body.session_id,
+                "intent": decision.intent,
+                "routing_category": routing_category,
+            },
         )
         log_analytics_event(
             event_type="rag_route",
@@ -4334,6 +4417,13 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
         direct_symptom_turn = False
         direct_first_slot = False
         provider_options_for_response: list[dict[str, Any]] = []
+        faq_concept = (
+            faq_question.concept
+            if faq_question is not None
+            and faq_question.intent in {GENERAL_INSURANCE_FAQ, MEMBER_BENEFITS}
+            and not faq_question.comparison
+            else None
+        )
         if direct_handoff:
             pre_turn_results.append({
                 "tool": "live_agent",
@@ -4419,7 +4509,22 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
 
         # P0 transaction guard: explicit confirmation is handled without an
         # LLM interpretation and calls the existing DB tool exactly once.
-        if direct_provider_selection is not None:
+        if decision.intent == GENERAL_INSURANCE_FAQ:
+            reply_text = answer_general_insurance_question(faq_question)
+            tool_results = pre_turn_results
+            turn_timing = {"llm_ms": 0.0, "ttft_ms": 0.0, "tool_ms": 0.0}
+            agent_turn_ms = 0.0
+            skip_cloud_tts = True
+        elif decision.intent == MEMBER_BENEFITS:
+            reply_text, member_tool_results, turn_timing = _run_member_insurance_turn(
+                body.session_id,
+                body.text,
+                faq_question,
+            )
+            tool_results = pre_turn_results + member_tool_results
+            agent_turn_ms = float(turn_timing.get("tool_ms", 0.0))
+            skip_cloud_tts = True
+        elif direct_provider_selection is not None:
             provider, slots, _updated = _select_provider_and_slots(
                 body.session_id,
                 db_pk,
@@ -4718,6 +4823,7 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
             decision,
             body.text,
             tool_results,
+            faq_concept=faq_concept,
         )
 
         # 3. Synthesize speech inline for model turns. Deterministic and RAG
@@ -4850,6 +4956,10 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
                 "session_id": body.session_id,
                 "db_pk": db_pk,
                 "intent": response_intent,
+                "routing_category": routing_category_for_intent(
+                    response_intent or decision.intent,
+                    rag_used=rag_used,
+                ),
                 "conversation_step": state.current_step,
                 "user_text_len": len(body.text),
                 "reply_text_len": len(reply_text),
@@ -5086,10 +5196,18 @@ def agent_stream(body: MessageRequest, background_tasks: BackgroundTasks):
                 path="stream",
             )
             decision = route_intent(body.text, routing_state)
+            faq_question = classify_insurance_question(
+                body.text,
+                last_concept=getattr(routing_state, "last_insurance_faq_concept", None),
+            )
             rag_route = classify_rag_need(
                 body.text,
                 routing_state,
                 current_intent=decision.intent,
+            )
+            routing_category = routing_category_for_intent(
+                decision.intent,
+                rag_used=rag_route.use_rag,
             )
             routing_ms = round(
                 (time.perf_counter() - routing_started) * 1000.0,
@@ -5104,6 +5222,15 @@ def agent_stream(body: MessageRequest, background_tasks: BackgroundTasks):
                 path="stream",
                 intent=decision.intent,
                 rag_mode=rag_route.mode,
+                routing_category=routing_category,
+            )
+            log_analytics_event(
+                event_type="intent_classified",
+                data={
+                    "session_id": body.session_id,
+                    "intent": decision.intent,
+                    "routing_category": routing_category,
+                },
             )
             log_analytics_event(
                 event_type="rag_route",
@@ -5125,6 +5252,13 @@ def agent_stream(body: MessageRequest, background_tasks: BackgroundTasks):
             direct_symptom_turn = False
             direct_first_slot = False
             provider_options_for_response: list[dict[str, Any]] = []
+            faq_concept = (
+                faq_question.concept
+                if faq_question is not None
+                and faq_question.intent in {GENERAL_INSURANCE_FAQ, MEMBER_BENEFITS}
+                and not faq_question.comparison
+                else None
+            )
             if direct_handoff:
                 pre_turn_results.append({
                     "tool": "live_agent",
@@ -5196,7 +5330,18 @@ def agent_stream(body: MessageRequest, background_tasks: BackgroundTasks):
                 and _looks_like_slot_selection(body.text)
             )
 
-            if direct_provider_selection is not None:
+            if decision.intent == GENERAL_INSURANCE_FAQ:
+                reply_text = answer_general_insurance_question(faq_question)
+                tool_results = pre_turn_results
+                stream_turn_timing = {"llm_ms": 0.0, "ttft_ms": 0.0, "tool_ms": 0.0}
+            elif decision.intent == MEMBER_BENEFITS:
+                reply_text, member_tool_results, stream_turn_timing = _run_member_insurance_turn(
+                    body.session_id,
+                    body.text,
+                    faq_question,
+                )
+                tool_results = pre_turn_results + member_tool_results
+            elif direct_provider_selection is not None:
                 provider, slots, _updated = _select_provider_and_slots(
                     body.session_id,
                     db_pk,
@@ -5487,6 +5632,7 @@ def agent_stream(body: MessageRequest, background_tasks: BackgroundTasks):
                 decision,
                 body.text,
                 tool_results,
+                faq_concept=faq_concept,
             )
             metadata = {
                 "turn_id": stream_turn_id,

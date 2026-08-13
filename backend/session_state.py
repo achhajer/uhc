@@ -13,6 +13,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from insurance_faq import GENERAL_INSURANCE_FAQ, MEMBER_BENEFITS
+
 
 CURRENT_STEPS = (
     "verify",
@@ -56,6 +58,7 @@ class AgentSessionState(BaseModel):
     auth_stage: str | None = "awaiting_ssn"
     current_step: str = "verify"
     last_appointment_id: int | None = None
+    last_insurance_faq_concept: str | None = None
 
 
 _state_cache: dict[str, AgentSessionState] = {}
@@ -151,6 +154,7 @@ def apply_turn_result(
     user_text: str,
     tool_results: list[dict[str, Any]],
     pending_booking: Mapping[str, Any] | None = None,
+    faq_concept: str | None = None,
 ) -> AgentSessionState:
     """Advance state from deterministic routing and completed tool results."""
     updated = state.model_copy(
@@ -160,8 +164,19 @@ def apply_turn_result(
         }
     )
 
+    if intent not in {"auth", GENERAL_INSURANCE_FAQ, MEMBER_BENEFITS}:
+        # Do not let a terminology topic leak into an unrelated later turn;
+        # authentication is the one exception because it may sit between the
+        # public definition and the member-specific follow-up.
+        updated.last_insurance_faq_concept = None
+
     if intent == "symptom_routing" and user_text.strip():
         updated.symptom = user_text.strip()
+
+    if faq_concept:
+        # Preserve the last explained concept so a natural follow-up such as
+        # "How much is mine?" can be escalated to member benefits.
+        updated.last_insurance_faq_concept = faq_concept
 
     if pending_booking:
         updated.pending_booking = bool(pending_booking.get("pending_booking", True))
@@ -267,7 +282,10 @@ def apply_turn_result(
                 updated.pending_booking_confirmed = False
                 updated.current_step = "confirm"
 
-    if not updated.authenticated and intent != "emergency":
+    if (
+        not updated.authenticated
+        and intent not in {"emergency", GENERAL_INSURANCE_FAQ}
+    ):
         updated.auth_stage = updated.auth_stage or "awaiting_ssn"
         updated.current_intent = "auth"
         updated.current_step = "verify"
