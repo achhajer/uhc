@@ -24,6 +24,7 @@ from .chunker import estimate_token_count
 from .config import RagConfig
 from .embeddings import EmbeddingProvider, create_embedding_provider
 from .models import PlanRecord, RagResult, RetrievedChunk
+from db_metrics import db_query_context
 from logger import log_latency_event
 
 
@@ -381,8 +382,19 @@ class SupabaseSessionResolver:
 
     def _execute(self, query: Any, metric: str) -> Any:
         started = time.perf_counter()
+        stage = {
+            "session_resolution_ms": "session_resolution",
+            "member_resolution_ms": "member_resolution",
+            "plan_resolution_ms": "plan_resolution",
+        }.get(metric, "unclassified")
         try:
-            return query.execute()
+            with db_query_context(
+                stage=stage,
+                blocking_first_audio=True,
+                result_needed_by_next_stage=True,
+                critical_path=True,
+            ):
+                return query.execute()
         finally:
             self.last_timings_ms[metric] = round(
                 (time.perf_counter() - started) * 1000.0,
@@ -595,7 +607,13 @@ class SupabaseHybridSearch:
             ),
         }
         try:
-            response = self.client.rpc(self.RPC_NAME, params).execute()
+            with db_query_context(
+                stage="retrieval",
+                blocking_first_audio=True,
+                result_needed_by_next_stage=True,
+                critical_path=True,
+            ):
+                response = self.client.rpc(self.RPC_NAME, params).execute()
         except Exception as exc:
             raise RagStorageError(
                 "Hybrid plan retrieval is unavailable. Apply migrations 006 "

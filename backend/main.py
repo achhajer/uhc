@@ -42,7 +42,7 @@ import math
 from collections.abc import Mapping
 from queue import Empty, Queue
 from threading import Event, RLock, Thread, Timer
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from typing import Any, Callable
 
@@ -180,8 +180,11 @@ from rag.models import RagResult
 from rag.router import classify_rag_need
 from db_metrics import (
     bind_db_metrics,
+    db_query_context,
     db_metrics_snapshot,
+    get_db_query_context,
     instrument_supabase_client,
+    record_state_write_decision,
     start_db_metrics,
     stop_db_metrics,
 )
@@ -209,6 +212,12 @@ _pending_auth_ssn: dict[str, str] = {}
 # This is only an optimization hint.  A cold process still hydrates from
 # Supabase, so restart/recovery semantics remain database-backed.
 _persisted_state_fingerprints: dict[str, tuple[int, str]] = {}
+# Warm transcript data is trusted only after it has been hydrated from or
+# successfully written to the server-owned Supabase row.  The client never
+# supplies transcript content, member identity, or plan identity.
+_transcript_cache: dict[tuple[int, int], list[dict[str, Any]]] = {}
+_transcript_cache_locks: dict[tuple[int, int], RLock] = {}
+_transcript_cache_guard = RLock()
 
 # ---------------------------------------------------------------------------
 # Structured-data priority for frontend card rendering.
@@ -406,6 +415,17 @@ def _remember_persisted_state(db_pk: int, state: AgentSessionState) -> None:
     )
 
 
+def _transcript_cache_key(db_pk: int) -> tuple[int, int]:
+    """Scope a warm cache to this process's trusted Supabase client and row."""
+    return id(_supabase), int(db_pk)
+
+
+def _transcript_lock(db_pk: int) -> RLock:
+    key = _transcript_cache_key(db_pk)
+    with _transcript_cache_guard:
+        return _transcript_cache_locks.setdefault(key, RLock())
+
+
 def _remember_authenticated_plan_context(
     session_id: str,
     auth_result: Mapping[str, Any] | None,
@@ -467,12 +487,18 @@ def _get_or_create_db_session(session_id: str) -> int:
         # Supabase returns the inserted row here.  Hydrating from that result
         # avoids the old INSERT -> SELECT state_json -> UPDATE default state
         # sequence on every cold session.
-        res = (
-            _supabase.table("conversation_sessions")
-            .insert(insert_payload)
-            .select("session_id, state_json, authenticated, member_id")
-            .execute()
-        )
+        with db_query_context(
+            stage="session_resolution",
+            blocking_first_audio=True,
+            result_needed_by_next_stage=True,
+            critical_path=True,
+        ):
+            res = (
+                _supabase.table("conversation_sessions")
+                .insert(insert_payload)
+                .select("session_id, state_json, authenticated, member_id")
+                .execute()
+            )
     except Exception as exc:
         # Deployments that have not applied migration_002 yet can still create
         # a session.  Only fall back for a clearly missing state_json column;
@@ -481,11 +507,17 @@ def _get_or_create_db_session(session_id: str) -> int:
         error_text = str(exc).lower()
         if "state_json" not in error_text and "schema cache" not in error_text:
             raise
-        res = (
-            _supabase.table("conversation_sessions")
-            .insert({key: value for key, value in insert_payload.items() if key != "state_json"})
-            .execute()
-        )
+        with db_query_context(
+            stage="session_resolution",
+            blocking_first_audio=True,
+            result_needed_by_next_stage=True,
+            critical_path=True,
+        ):
+            res = (
+                _supabase.table("conversation_sessions")
+                .insert({key: value for key, value in insert_payload.items() if key != "state_json"})
+                .execute()
+            )
 
     if not res.data:
         raise RuntimeError("Supabase did not return the created conversation session.")
@@ -505,6 +537,7 @@ def _get_or_create_db_session(session_id: str) -> int:
         ),
     )
     _remember_persisted_state(pk, state)
+    _transcript_cache[_transcript_cache_key(pk)] = []
     log.info("Created unauthenticated conversation_session pk=%d for session_id=%s", pk, session_id)
     return pk
 
@@ -525,12 +558,18 @@ def _rag_debug_enabled() -> bool:
 def _read_persisted_state(db_pk: int) -> dict[str, Any] | None:
     """Read state_json when migration 002 is present; fall back safely before it."""
     try:
-        res = (
-            _supabase.table("conversation_sessions")
-            .select("state_json")
-            .eq("session_id", db_pk)
-            .execute()
-        )
+        with db_query_context(
+            stage="state_hydration",
+            blocking_first_audio=True,
+            result_needed_by_next_stage=True,
+            critical_path=True,
+        ):
+            res = (
+                _supabase.table("conversation_sessions")
+                .select("state_json")
+                .eq("session_id", db_pk)
+                .execute()
+            )
     except Exception:
         # Existing deployments may not have applied migration_002 yet. The
         # in-memory state helper still keeps the workflow deterministic.
@@ -541,7 +580,15 @@ def _read_persisted_state(db_pk: int) -> dict[str, Any] | None:
     return persisted if isinstance(persisted, dict) else None
 
 
-def _persist_session_state(db_pk: int, state: AgentSessionState) -> None:
+def _persist_session_state(
+    db_pk: int,
+    state: AgentSessionState,
+    *,
+    stage: str | None = None,
+    blocking_first_audio: bool | None = None,
+    result_needed_by_next_stage: bool | None = None,
+    critical_path: bool | None = None,
+) -> bool | None:
     """Persist safe workflow metadata without making state a hard DB dependency."""
     fingerprint = _state_fingerprint(state)
     previous = _persisted_state_fingerprints.get(state.session_id)
@@ -550,20 +597,57 @@ def _persist_session_state(db_pk: int, state: AgentSessionState) -> None:
         and _db_session_pk.get(state.session_id) == int(db_pk)
     ):
         # Warm-session no-op: the exact state is already durable.
-        return
+        return False
     try:
-        _supabase.table("conversation_sessions").update(
-            {
-                "state_json": state_to_dict(state),
-                "authenticated": state.authenticated,
-                "member_id": state.member_id,
-            }
-        ).eq("session_id", db_pk).execute()
+        active_context = get_db_query_context()
+        if stage is None:
+            stage = (
+                active_context.stage
+                if active_context.stage != "unclassified"
+                else "state_persist"
+            )
+        if blocking_first_audio is None:
+            blocking_first_audio = (
+                active_context.blocking_first_audio
+                if active_context.stage != "unclassified"
+                else True
+            )
+        if result_needed_by_next_stage is None:
+            result_needed_by_next_stage = (
+                active_context.result_needed_by_next_stage
+                if active_context.stage != "unclassified"
+                else True
+            )
+        if critical_path is None:
+            critical_path = (
+                active_context.critical_path
+                if active_context.stage != "unclassified"
+                else True
+            )
+        query_context = (
+            nullcontext()
+            if active_context.stage != "unclassified"
+            else db_query_context(
+                stage=stage,
+                blocking_first_audio=blocking_first_audio,
+                result_needed_by_next_stage=result_needed_by_next_stage,
+                critical_path=critical_path,
+            )
+        )
+        with query_context:
+            _supabase.table("conversation_sessions").update(
+                {
+                    "state_json": state_to_dict(state),
+                    "authenticated": state.authenticated,
+                    "member_id": state.member_id,
+                }
+            ).eq("session_id", db_pk).execute()
     except Exception:
         # Keep current deployments functional until migration_002 is applied.
         log.debug("state_json persistence unavailable; using in-memory state")
-        return
+        return None
     _persisted_state_fingerprints[state.session_id] = (int(db_pk), fingerprint)
+    return True
 
 
 def _ensure_session_state(session_id: str, db_pk: int) -> AgentSessionState:
@@ -1515,7 +1599,37 @@ def _sync_state_after_turn(
     if updated.auth_stage:
         _auth_stage[updated.session_id] = updated.auth_stage
     saved = save_session_state(updated)
-    _persist_session_state(db_pk, saved)
+    previous_values = state_to_dict(state)
+    persisted_entry = _persisted_state_fingerprints.get(saved.session_id)
+    if persisted_entry is not None and int(persisted_entry[0]) == int(db_pk):
+        try:
+            decoded = json.loads(persisted_entry[1])
+        except (TypeError, ValueError, json.JSONDecodeError):
+            decoded = None
+        if isinstance(decoded, dict):
+            # Compare against the last server-confirmed state, not merely the
+            # pre-routing object.  Deterministic auth/tool paths may already
+            # have updated the in-memory object before this synchronization.
+            previous_values = decoded
+    updated_values = state_to_dict(saved)
+    dirty_fields = sorted(
+        key
+        for key in set(previous_values) | set(updated_values)
+        if previous_values.get(key) != updated_values.get(key)
+    )
+    with db_query_context(
+        stage="state_persist",
+        blocking_first_audio=False,
+        result_needed_by_next_stage=False,
+        critical_path=False,
+    ):
+        # Keep this call two-argument compatible with existing safety tests and
+        # deployment hooks that replace the persistence function.
+        write_performed = _persist_session_state(db_pk, saved)
+    record_state_write_decision(
+        skipped=write_performed is False,
+        dirty_fields=dirty_fields,
+    )
     return saved
 
 
@@ -1612,41 +1726,130 @@ def _update_auth_stage(
 def _append_to_transcript(db_pk: int, user_text: str, reply_text: str,
                            tool_calls_summary: list[dict],
                            auth_stage: str | None = None) -> None:
-    """Append this turn's messages to the JSONB transcript in Supabase."""
-    ts = datetime.now(timezone.utc).isoformat()
-    res = (
-        _supabase.table("conversation_sessions")
-        .select("transcript_json")
-        .eq("session_id", db_pk)
-        .execute()
-    )
-    if not res.data:
-        return
-    current: list = sanitize_log_payload(
-        res.data[0].get("transcript_json") or [],
-        auth_stage=auth_stage,
-    )
+    """Append this turn using a trusted warm cache, with cold recovery.
 
-    safe_user_text = redact_sensitive_user_text(user_text, auth_stage=auth_stage)
-    user_entry = {"role": "user", "content": safe_user_text, "ts": ts}
-    if safe_user_text == REDACTED_VERIFICATION_INPUT:
-        user_entry["sensitive"] = True
-    current.append(user_entry)
-    if tool_calls_summary:
-        current.append({
-            "role": "tools",
-            "calls": sanitize_log_payload(tool_calls_summary, auth_stage=auth_stage),
+    A warm process already owns the authoritative session mapping and has
+    either hydrated this transcript or successfully persisted it.  Re-reading
+    the JSONB column before every append adds a redundant network round trip.
+    If the cache is absent (for example after a restart), hydrate it once from
+    Supabase, then continue using the same safe single-writer path.
+    """
+    cache_key = _transcript_cache_key(db_pk)
+    lock = _transcript_lock(db_pk)
+    with lock:
+        current = _transcript_cache.get(cache_key)
+        if current is None:
+            with db_query_context(
+                stage="transcript_hydration",
+                blocking_first_audio=False,
+                result_needed_by_next_stage=False,
+                critical_path=False,
+            ):
+                res = (
+                    _supabase.table("conversation_sessions")
+                    .select("transcript_json")
+                    .eq("session_id", db_pk)
+                    .execute()
+                )
+            if not res.data:
+                return
+            current = sanitize_log_payload(
+                res.data[0].get("transcript_json") or [],
+                auth_stage=auth_stage,
+            )
+
+        # Work on a new list so a failed write never mutates the last known
+        # durable cache.  The entries are redacted before they reach memory or
+        # Supabase; verification values are never retained here.
+        updated = list(current)
+        ts = datetime.now(timezone.utc).isoformat()
+        safe_user_text = redact_sensitive_user_text(user_text, auth_stage=auth_stage)
+        user_entry = {"role": "user", "content": safe_user_text, "ts": ts}
+        if safe_user_text == REDACTED_VERIFICATION_INPUT:
+            user_entry["sensitive"] = True
+        updated.append(user_entry)
+        if tool_calls_summary:
+            updated.append({
+                "role": "tools",
+                "calls": sanitize_log_payload(tool_calls_summary, auth_stage=auth_stage),
+                "ts": ts,
+            })
+        updated.append({
+            "role": "assistant",
+            "content": redact_sensitive_user_text(reply_text, auth_stage=auth_stage),
             "ts": ts,
         })
-    current.append({
-        "role": "assistant",
-        "content": redact_sensitive_user_text(reply_text, auth_stage=auth_stage),
-        "ts": ts,
-    })
 
-    _supabase.table("conversation_sessions").update(
-        {"transcript_json": current}
-    ).eq("session_id", db_pk).execute()
+        with db_query_context(
+            stage="transcript_persist",
+            blocking_first_audio=False,
+            result_needed_by_next_stage=False,
+            critical_path=False,
+        ):
+            _supabase.table("conversation_sessions").update(
+                {"transcript_json": updated}
+            ).eq("session_id", db_pk).execute()
+        _transcript_cache[cache_key] = updated
+
+
+def _persist_transcript_in_background(
+    db_metrics: Any | None,
+    *,
+    session_id: str,
+    turn_id: str,
+    db_pk: int,
+    user_text: str,
+    reply_text: str,
+    tool_calls_summary: list[dict],
+    auth_stage: str | None,
+) -> None:
+    """Persist non-critical transcript data after a stream has been sent.
+
+    FastAPI owns execution of the BackgroundTasks queue.  We bind the same
+    request metrics object only for the deferred query trace; no unbounded
+    thread or fire-and-forget task is created here.
+    """
+    db_token = bind_db_metrics(db_metrics) if db_metrics is not None else None
+    started = time.perf_counter()
+    try:
+        _append_to_transcript(
+            db_pk,
+            user_text,
+            reply_text,
+            tool_calls_summary,
+            auth_stage,
+        )
+        deferred_metrics = db_metrics.snapshot() if db_metrics is not None else {}
+        log_latency_event(
+            "transcript_persist_deferred",
+            session_id=session_id,
+            turn_id=turn_id,
+            duration_ms=(time.perf_counter() - started) * 1000.0,
+            status="success",
+            path="stream",
+            db_query_count=deferred_metrics.get("db_query_count", 0),
+            db_total_ms=deferred_metrics.get("db_total_ms", 0.0),
+            db_queries=deferred_metrics.get("db_queries", []),
+            noncritical_db_ms=deferred_metrics.get("noncritical_db_ms", 0.0),
+        )
+    except Exception:
+        log.exception("Deferred transcript persistence failed")
+        deferred_metrics = db_metrics.snapshot() if db_metrics is not None else {}
+        log_latency_event(
+            "transcript_persist_deferred",
+            session_id=session_id,
+            turn_id=turn_id,
+            duration_ms=(time.perf_counter() - started) * 1000.0,
+            status="error",
+            path="stream",
+            db_query_count=deferred_metrics.get("db_query_count", 0),
+            db_total_ms=deferred_metrics.get("db_total_ms", 0.0),
+            db_queries=deferred_metrics.get("db_queries", []),
+            noncritical_db_ms=deferred_metrics.get("noncritical_db_ms", 0.0),
+        )
+    finally:
+        if db_token is not None:
+            stop_db_metrics(db_token)
 
 
 def _pick_structured_data(tool_results: list[dict]) -> dict | None:
@@ -2678,6 +2881,7 @@ def _stream_model_route_response(
     db_ms: float,
     rag_route: Any | None = None,
     db_metrics: Any | None = None,
+    background_tasks: BackgroundTasks | None = None,
 ) -> StreamingResponse:
     """Create an SSE response whose worker forwards model chunks immediately."""
     rag_used = rag_route is not None
@@ -3209,18 +3413,38 @@ def _stream_model_route_response(
                 tool_results,
             )
 
-            # Keep a complete, normalized reply available for transcript and
-            # testing even though model_text_delta events were already delivered.
-            try:
-                _append_to_transcript(
-                    db_pk,
-                    body.text,
-                    reply_text,
-                    tool_results,
+            # Transcript data is useful for recovery and audit, but it is not
+            # needed to produce the current answer or the first audio chunk.
+            # FastAPI executes this bounded background task after the SSE body
+            # has been delivered.  Direct unit callers without a route-owned
+            # BackgroundTasks object retain the synchronous compatibility path.
+            tools_called_summary = [
+                {"tool": item.get("tool"), "args": item.get("args", {})}
+                for item in tool_results
+            ]
+            if background_tasks is not None:
+                background_tasks.add_task(
+                    _persist_transcript_in_background,
+                    db_metrics,
+                    session_id=body.session_id,
+                    turn_id=stream_turn_id,
+                    db_pk=db_pk,
+                    user_text=body.text,
+                    reply_text=reply_text,
+                    tool_calls_summary=tools_called_summary,
                     auth_stage=state.auth_stage,
                 )
-            except Exception:
-                log.exception("Failed to persist streamed transcript")
+            else:
+                try:
+                    _append_to_transcript(
+                        db_pk,
+                        body.text,
+                        reply_text,
+                        tools_called_summary,
+                        auth_stage=state.auth_stage,
+                    )
+                except Exception:
+                    log.exception("Failed to persist streamed transcript")
         finally:
             if db_token is not None:
                 stop_db_metrics(db_token)
@@ -3391,7 +3615,27 @@ def _stream_model_route_response(
             model_complete_ms=stream_timing["model_complete_ms"],
             db_query_count=stream_timing["db_query_count"],
             db_total_ms=stream_timing["db_total_ms"],
+            supabase_call_count=stream_timing.get(
+                "supabase_call_count", stream_timing["db_query_count"]
+            ),
+            supabase_total_ms=stream_timing.get(
+                "supabase_total_ms", stream_timing["db_total_ms"]
+            ),
             db_queries=stream_timing["db_queries"],
+            required_db_before_retrieval_ms=stream_timing.get(
+                "required_db_before_retrieval_ms", 0.0
+            ),
+            retrieval_rpc_ms=stream_timing.get("retrieval_rpc_ms", 0.0),
+            required_db_after_retrieval_ms=stream_timing.get(
+                "required_db_after_retrieval_ms", 0.0
+            ),
+            noncritical_db_ms=stream_timing.get("noncritical_db_ms", 0.0),
+            state_persist_ms=stream_timing.get("state_persist_ms", 0.0),
+            supabase_critical_path_ms=stream_timing.get(
+                "supabase_critical_path_ms", 0.0
+            ),
+            state_write_skipped=stream_timing.get("state_write_skipped"),
+            state_dirty_fields=stream_timing.get("state_dirty_fields", []),
             **{
                 key: stream_timing[key]
                 for key in (
@@ -4583,14 +4827,20 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
         tools_called_summary = [{"tool": t["tool"], "args": t["args"]} for t in tool_results]
         captured_tools = list(current_turn_tools.get() or [])
 
-        # 4. Offload transcript persistence to async background task (non-blocking)
+        # 4. Offload transcript persistence to FastAPI's bounded background
+        # task queue.  It is not needed for the current answer, but the same
+        # request-scoped metrics object keeps the deferred DB operation
+        # observable without putting it back on the voice-critical path.
         background_tasks.add_task(
-            _append_to_transcript,
-            db_pk,
-            body.text,
-            reply_text,
-            tools_called_summary,
-            auth_stage,
+            _persist_transcript_in_background,
+            _db_metrics,
+            session_id=body.session_id,
+            turn_id=turn_id,
+            db_pk=db_pk,
+            user_text=body.text,
+            reply_text=reply_text,
+            tool_calls_summary=tools_called_summary,
+            auth_stage=auth_stage,
         )
 
         # Log turn level performance metrics to analytics.jsonl
@@ -4703,7 +4953,7 @@ def agent_message(body: MessageRequest, background_tasks: BackgroundTasks):
 
 
 @app.post("/agent/stream")
-def agent_stream(body: MessageRequest):
+def agent_stream(body: MessageRequest, background_tasks: BackgroundTasks):
     """
     Stream agent response tokens real-time over Server-Sent Events (SSE).
     Enables instant Text-To-Speech (TTS) audio playback on the frontend.
@@ -5093,6 +5343,7 @@ def agent_stream(body: MessageRequest):
                     db_ms=db_ms,
                     rag_route=rag_route,
                     db_metrics=_db_metrics,
+                    background_tasks=background_tasks,
                 )
             elif direct_handoff:
                 reply_text = (
@@ -5149,6 +5400,7 @@ def agent_stream(body: MessageRequest):
                         routing_ms=routing_ms,
                         db_ms=db_ms,
                         db_metrics=_db_metrics,
+                        background_tasks=background_tasks,
                     )
                 # _run_agent_turn returns (reply, tools, timing); the timing
                 # value was previously omitted here and caused tuple-unpack
